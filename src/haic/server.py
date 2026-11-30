@@ -19,7 +19,8 @@ BASE_INSTRUCTIONS = """\
 Správa webhostingových serverů (nginx, PHP-FPM, bind9, MariaDB, certbot) na Debianu 13.
 Servery a jejich role jsou v inventáři – začni nástrojem list_servers.
 Služby: nginx, named, mariadb, phpX.Y-fpm (např. php8.4-fpm).
-Kromě helpers_update jsou všechny nástroje jen pro čtení.
+Zápisové nástroje: helpers_update, package_install, firewall_allow, firewall_remove;
+ostatní jsou jen pro čtení.
 """
 
 
@@ -176,6 +177,38 @@ async def firewall_rules(server: str) -> str:
     nft list ruleset (včetně pravidel Dockeru) a případná legacy iptables
     pravidla. Uložená konfigurace: read_file /etc/nftables.conf, /etc/ufw/."""
     return _text(await _helper(server, "haic-net", "firewall"))
+
+
+WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+
+@mcp.tool(annotations=WRITE)
+async def firewall_allow(server: str, service: str, source: str | None = None) -> str:
+    """Povolí ve ufw příchozí provoz pro službu: http (80/tcp), https (443/tcp),
+    dns (53/tcp+udp). Volitelně jen ze zdrojové adresy/prefixu (např. IP
+    secondary DNS). SSH a výchozí politiku tento nástroj nemění."""
+    args = ["allow", service] + (["from", source] if source else [])
+    return _text(await _helper(server, "haic-firewall", *args))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def firewall_remove(server: str, service: str, source: str | None = None) -> str:
+    """Odebere pravidlo ufw přidané přes firewall_allow (stejná služba a zdroj).
+    Služba pak přestane být zvenku dostupná."""
+    args = ["remove", service] + (["from", source] if source else [])
+    return _text(await _helper(server, "haic-firewall", *args))
+
+
+@mcp.tool(annotations=WRITE)
+async def package_install(server: str, packages: list[str]) -> str:
+    """Nainstaluje balíčky z povoleného seznamu (nginx, php8.4-*, bind9*,
+    mariadb-*, certbot, python3-certbot-dns-rfc2136, …) přes apt. Debian
+    nainstalované služby rovnou spustí – před otevřením portů (firewall_allow)
+    jsou zvenku nedostupné."""
+    if not packages:
+        raise ToolError("no packages given")
+    return _text(await _helper(server, "haic-pkg", "install", *packages, timeout=900))
 
 
 async def _release() -> release.Release:
