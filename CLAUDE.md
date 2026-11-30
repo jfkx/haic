@@ -1,6 +1,7 @@
 # CLAUDE.md
 
-Tento soubor poskytuje kontext pro Claude Code při práci v tomto repozitáři.
+Tento soubor poskytuje kontext pro Claude Code při **vývoji** haic. Pokyny
+pro provozní instanci (správa serverů) jsou v `controller/CLAUDE.md`.
 
 ## O projektu
 
@@ -16,13 +17,19 @@ Spravované služby na cílových serverech:
 
 ## Prostředí
 
-- Claude Code běží v Docker kontejneru = **ovládací instance**. Každá instance
-  (prostředí / projekt) má vlastní konfiguraci a vlastní SSH klíč, kód je
-  společný (tento veřejný repozitář).
+- **Vývojový kontejner** (tady): vývoj haic (a dalších projektů), PR, testy.
+  Smí přistupovat jen na **testovací** servery (pro vyzkoušení helperů a
+  nástrojů); produkční servery spravuje výhradně provozní kontejner.
+- **Provozní kontejner = ovládací instance** (`docker/Dockerfile`, vzor
+  nasazení `examples/controller/`): Claude Code + MCP server haic, pracovní
+  adresář `controller/`. Každá instance (prostředí / projekt) má vlastní
+  konfiguraci a SSH klíč; kód je společný (tento veřejný repozitář) a
+  v obrazu jen pro čtení – aktualizace = nový build.
 - Git repozitář: `git@github.com:jfkx/haic.git`, hlavní větev `main`.
   **Repozitář je veřejný** – nesmí obsahovat nic specifického pro instanci
   (hostname, IP, uživatele, poznámky k serverům) ani tajné údaje.
-- SSH klíč instance pro přístup na servery: `~/.ssh/id_ed25519`.
+- SSH klíč instance (`~/.ssh/id_ed25519`) vygeneruje provozní kontejner při
+  prvním startu; na servery se dostane bootstrapem.
 - Spojení se navazuje **pouze z kontejneru na servery** – kontejner není ze
   serverů dosažitelný. Nic na serverech nesmí záviset na běžícím kontejneru
   (např. obnova certifikátů musí běžet samostatně na serveru).
@@ -37,6 +44,7 @@ Mimo git, cesta přes proměnné prostředí (Docker `--env-file`) nebo soubor
 | `HAIC_INSTANCE` | název instance |
 | `HAIC_CONFIG` | adresář s konfigurací instance |
 | `HAIC_ENV_FILE` | jiný env soubor místo `<repo>/.env` |
+| `HAIC_RELEASE_URL` | odkud stahovat `helpers-release` (výchozí veřejný GitHub) |
 
 `$HAIC_CONFIG` obsahuje `inventory.yaml` (servery a role, vzor
 `examples/config/`) a `notes.md` (pokyny k instanci – MCP server je přidává
@@ -112,11 +120,13 @@ pracuj přes role z inventáře, ne přes pevně daný hostname.
 ## Struktura repozitáře
 
 ```
-examples/                   vzor env souboru a konfigurace instance
+examples/                   vzory: env, konfigurace instance, nasazení kontejneru
+docker/                     obraz provozního kontejneru (Dockerfile, entrypoint)
+controller/                 pracovní adresář provozní instance (CLAUDE.md, .mcp.json)
 src/haic/config.py          konfigurace instance (HAIC_CONFIG, .env)
 src/haic/inventory.py       načtení a validace inventáře
 src/haic/remote.py          spouštění helperů přes ssh (+ parse klíč=hodnota)
-src/haic/release.py         podepsaný balík helperů z větve helpers-release
+src/haic/release.py         podepsaný balík helperů (helpers-release, cache v ~/.cache/haic)
 src/haic/server.py          MCP server – nástroje (entry point `haic-mcp`)
 server/sbin/haic-*          pomocné skripty pro server, běží jako root přes sudo
 server/sbin/haic-update     instalace podepsaného balíku helperů (bez rootu)
@@ -125,7 +135,7 @@ server/allowed_signers      veřejný klíč pro ověření podpisu balíků
 scripts/build-bundle.sh     sestavení balíku helperů (používá CI)
 scripts/bootstrap-*.sh      bootstrap existujícího serveru přes SSH
 scripts/cloud-init.sh       user-data pro bootstrap nového serveru
-.github/workflows/          testy, podepisování balíku helperů
+.github/workflows/          testy, build obrazu, podepisování balíku helperů
 tests/                      pytest
 .mcp.json                   registrace MCP serveru pro Claude Code
 ```
@@ -166,8 +176,11 @@ PR se změnou server/sbin → uživatel mergne do main
 2. Bootstrap (root, spouští uživatel):
    - nový server: `scripts/cloud-init.sh > user-data.yaml` → user-data při
      zakládání VPS,
-   - existující server: `scripts/bootstrap-server.sh <ssh-cíl> [sudo|root|docker:<image>]`
-     (údaje pro bootstrap bývají v inventáři v klíči `bootstrap`).
+   - existující server: `scripts/bootstrap-server.sh <ssh-cíl> [sudo|root|docker:<image>] [klíče]`
+     – `klíče` = soubor s veřejnými klíči ovládacích instancí (nahradí
+     `authorized_keys` uživatele haic; u testovacího serveru i klíč
+     vývojového kontejneru); údaje pro bootstrap bývají v inventáři v
+     klíči `bootstrap`.
 3. Ověřit `server_info` / `helpers_status`.
 
 ## Konvence
@@ -189,7 +202,11 @@ PR se změnou server/sbin → uživatel mergne do main
 - `uv run pytest` – inventář, quotování ssh argumentů, validace vstupů helperů
   (helpery se lokálně spouštějí s neplatnými vstupy, musí skončit exit 2),
   podpisový řetězec `haic-update` (dočasný klíč, `HAIC_TEST_ROOT`).
-- CI spouští testy na každém PR (`.github/workflows/tests.yml`).
+- CI spouští testy na každém PR (`.github/workflows/tests.yml`) a při změně
+  kódu nebo `docker/` ověří build obrazu (`docker.yml`). Lokálně Docker
+  v kontejneru není.
+- Změny v `controller/` (pokyny a nastavení provozní instance) jdou také
+  přes PR; do instance se dostanou novým buildem obrazu.
 - Každé rozšíření helperu = nové testy odmítnutých vstupů v
   `tests/test_helpers.py`.
 
