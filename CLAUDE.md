@@ -122,7 +122,10 @@ pracuj přes role z inventáře, ne přes pevně daný hostname.
 ```
 examples/                   vzory: env, konfigurace instance, nasazení kontejneru
 docker/                     obraz provozního kontejneru (Dockerfile, entrypoint)
-controller/                 pracovní adresář provozní instance (CLAUDE.md, .mcp.json)
+controller/                 CLAUDE.md a .mcp.json provozní instance (entrypoint je
+                            kopíruje do ~/controller – pracovní adresář ve volume)
+docker/managed-settings.json  zákazy pro Claude Code v provozním kontejneru (ssh, ~/.ssh)
+docker/claude-wrapper.sh    `claude` spuštěný z ~ se přepne do ~/controller
 src/haic/config.py          konfigurace instance (HAIC_CONFIG, .env)
 src/haic/inventory.py       načtení a validace inventáře
 src/haic/remote.py          spouštění helperů přes ssh (+ parse klíč=hodnota)
