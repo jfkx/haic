@@ -1,0 +1,83 @@
+#!/bin/bash
+# haic-firewall – otevírání portů spravovaných služeb ve ufw.
+#
+# Použití: haic-firewall status
+#          haic-firewall allow  <služba> [from <adresa/prefix>]
+#          haic-firewall remove <služba> [from <adresa/prefix>]
+#
+# Služby: http (80/tcp), https (443/tcp), dns (53/tcp + 53/udp)
+#
+# Helper mění jen vlastní pravidla označená komentářem "haic:<služba>:<zdroj>".
+# Nikdy nesahá na SSH, výchozí politiku ani nezapíná/nevypíná ufw.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-firewall: $*" >&2; exit 2; }
+fail() { echo "haic-firewall: $*" >&2; exit 1; }
+
+usage="usage: haic-firewall status | allow|remove <http|https|dns> [from <addr/prefix>]"
+[ $# -ge 1 ] || die "$usage"
+action=$1
+
+case "$action" in
+    status)
+        [ $# -eq 1 ] || die "$usage"
+        command -v ufw >/dev/null || fail "ufw not installed"
+        ufw status numbered
+        exit 0
+        ;;
+    allow|remove) ;;
+    *) die "action not allowed: $action" ;;
+esac
+
+[ $# -eq 2 ] || { [ $# -eq 4 ] && [ "$3" = from ]; } || die "$usage"
+service=$2
+src=any
+if [ $# -eq 4 ]; then
+    src=$4
+    ipv4='^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$'
+    ipv6='^[0-9a-fA-F:]*:[0-9a-fA-F:]*(/([0-9]{1,2}|1[01][0-9]|12[0-8]))?$'
+    [[ $src =~ $ipv4 || $src =~ $ipv6 ]] || die "invalid source address: $src"
+fi
+
+case "$service" in
+    http)  rules=(80/tcp) ;;
+    https) rules=(443/tcp) ;;
+    dns)   rules=(53/tcp 53/udp) ;;
+    *) die "service not allowed: $service" ;;
+esac
+
+command -v ufw >/dev/null || fail "ufw not installed"
+tag="haic:$service:$src"
+
+# Číslo prvního pravidla s komentářem přesně "# <tag>" (nebo nic).
+rule_number() {
+    ufw status numbered | awk -v t="# $tag" '
+        { sub(/[ \t]+$/, "") }
+        length($0) >= length(t) && substr($0, length($0) - length(t) + 1) == t {
+            if (match($0, /^\[ *[0-9]+\]/)) {
+                n = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", n); print n; exit
+            }
+        }'
+}
+
+case "$action" in
+    allow)
+        for r in "${rules[@]}"; do
+            ufw allow proto "${r#*/}" from "$src" to any port "${r%/*}" comment "$tag"
+        done
+        ;;
+    remove)
+        removed=0
+        for _ in $(seq 1 20); do
+            n=$(rule_number)
+            [ -n "$n" ] || break
+            ufw --force delete "$n"
+            removed=$((removed + 1))
+        done
+        [ "$removed" -gt 0 ] || echo "no rule tagged $tag"
+        ;;
+esac
+
+echo "---"
+ufw status numbered

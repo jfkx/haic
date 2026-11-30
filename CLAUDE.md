@@ -201,6 +201,10 @@ PR se změnou server/sbin → uživatel mergne do main
   - MariaDB: změny oprávnění a schémat nejdřív zkontroluj, destruktivní
     operace (`DROP`, `DELETE`, `TRUNCATE`) jen po výslovném potvrzení.
 - Preferuj `reload` před `restart`, aby nedošlo k výpadku.
+- Firewall (ufw) měň jen přes `haic-firewall` (`firewall_allow` /
+  `firewall_remove`) – jen pro služby http, https, dns. SSH, výchozí
+  politiku a zapnutí/vypnutí ufw nikdy neměň. Port otevři až po
+  nakonfigurování služby.
 - Nevratné nebo rizikové akce (mazání dat, restart produkčních služeb,
   změny firewallu, DNS změny s dopadem na provoz) proveď až po potvrzení
   uživatelem.
