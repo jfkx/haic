@@ -23,6 +23,7 @@ ALLOWED=(
     /etc/nftables.conf
     /etc/nftables.d
     /etc/ufw
+    /var/backups/haic/dns
 )
 MAX_SIZE=$((1024 * 1024))
 
