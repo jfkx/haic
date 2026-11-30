@@ -4,6 +4,23 @@
 # s Claude Code se pracuje přes `docker exec -it <kontejner> claude`.
 set -euo pipefail
 
+# Volume musí patřit uživateli kontejneru (HAIC_UID/HAIC_GID z buildu).
+owner_hint() {
+    echo "haic: kontejner běží jako $(id -u):$(id -g), $1 patří $(stat -c %u:%g "$1")." >&2
+    echo "haic: nastav HAIC_UID/HAIC_GID v .env na vlastníka adresáře (nebo ho chown)" >&2
+    echo "haic: a obraz postav znovu: docker compose up -d --build" >&2
+}
+if [ ! -w "$HOME" ]; then
+    echo "haic: CHYBA – do domovského adresáře $HOME nejde zapisovat." >&2
+    owner_hint "$HOME"
+    exec sleep infinity   # nespouštět se dokola (restart: unless-stopped)
+fi
+config_dir=${HAIC_CONFIG:-/etc/haic}
+if [ -d "$config_dir" ] && [ ! -w "$config_dir" ]; then
+    echo "haic: varování – $config_dir je jen pro čtení (poznámky nepůjde doplňovat)." >&2
+    owner_hint "$config_dir"
+fi
+
 key="$HOME/.ssh/id_ed25519"
 if [ ! -f "$key" ]; then
     install -d -m 700 "$HOME/.ssh"
