@@ -18,7 +18,8 @@ Spravované služby na cílových serverech:
 ## Prostředí
 
 - **Vývojový kontejner** (tady): vývoj haic (a dalších projektů), PR, testy.
-  Servery odsud nespravuj – to dělá provozní kontejner.
+  Smí přistupovat jen na **testovací** servery (pro vyzkoušení helperů a
+  nástrojů); produkční servery spravuje výhradně provozní kontejner.
 - **Provozní kontejner = ovládací instance** (`docker/Dockerfile`, vzor
   nasazení `examples/controller/`): Claude Code + MCP server haic, pracovní
   adresář `controller/`. Každá instance (prostředí / projekt) má vlastní
@@ -177,8 +178,9 @@ PR se změnou server/sbin → uživatel mergne do main
      zakládání VPS,
    - existující server: `scripts/bootstrap-server.sh <ssh-cíl> [sudo|root|docker:<image>] [klíče]`
      – `klíče` = soubor s veřejnými klíči ovládacích instancí (nahradí
-     `authorized_keys` uživatele haic); údaje pro bootstrap bývají v
-     inventáři v klíči `bootstrap`.
+     `authorized_keys` uživatele haic; u testovacího serveru i klíč
+     vývojového kontejneru); údaje pro bootstrap bývají v inventáři v
+     klíči `bootstrap`.
 3. Ověřit `server_info` / `helpers_status`.
 
 ## Konvence
