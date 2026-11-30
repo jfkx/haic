@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "haic": {
+      "command": "uv",
+      "args": ["run", "--quiet", "--project", "/work/haic", "haic-mcp"]
+    }
+  }
+}

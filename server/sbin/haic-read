@@ -1,0 +1,70 @@
+#!/bin/bash
+# haic-read – čtení konfigurace spravovaných služeb (jen povolené adresáře).
+#
+# Použití: haic-read cat <soubor>
+#          haic-read ls <adresář>
+#
+# Soubory s klíči a hesly se nevydávají vůbec, v ostatních se tajné hodnoty
+# (TSIG secret, password = ...) nahrazují textem <redacted>.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-read: $*" >&2; exit 2; }
+fail() { echo "haic-read: $*" >&2; exit 1; }
+
+ALLOWED=(
+    /etc/nginx
+    /etc/php
+    /etc/bind
+    /etc/mysql
+    /etc/letsencrypt/renewal
+    /var/lib/bind
+    /var/cache/bind
+)
+MAX_SIZE=$((1024 * 1024))
+
+[ $# -eq 2 ] || die "usage: haic-read cat|ls <path>"
+action=$1
+case "$action" in cat|ls) ;; *) die "action not allowed: $action" ;; esac
+path=$(realpath -e -- "$2" 2>/dev/null) || fail "not found: $2"
+
+allowed=0
+for prefix in "${ALLOWED[@]}"; do
+    if [ "$path" = "$prefix" ] || [[ $path == "$prefix"/* ]]; then
+        allowed=1
+        break
+    fi
+done
+[ "$allowed" -eq 1 ] || die "path not allowed: $path"
+
+case "$action" in
+    cat)
+        [ -f "$path" ] || fail "not a regular file: $path"
+        name=${path##*/}
+        shopt -s nocasematch
+        case "$name" in
+            *.key|*.private|*.pem|*.p12|*.pfx|*secret*|*.tsig|debian.cnf)
+                die "file contains secrets, not readable: $path" ;;
+        esac
+        shopt -u nocasematch
+        size=$(stat -c %s -- "$path")
+        [ "$size" -le "$MAX_SIZE" ] || fail "file too large ($size B): $path"
+        if [ "$(head -c 8192 -- "$path" | tr -d '\000' | wc -c)" != "$(head -c 8192 -- "$path" | wc -c)" ]; then
+            fail "binary file: $path"
+        fi
+        sed -E \
+            -e 's/(secret[[:space:]]+")[^"]*(")/\1<redacted>\2/g' \
+            -e 's/^([[:space:]]*(password|passwd|pass)[[:space:]]*=).*/\1 <redacted>/I' \
+            -e 's/^([[:space:]]*dns_rfc2136_secret[[:space:]]*=).*/\1 <redacted>/I' \
+            -e 's/^([[:space:]]*(env|php_value|php_admin_value)\[[^]]*(pass|secret|key|token)[^]]*\][[:space:]]*=).*/\1 <redacted>/I' \
+            -- "$path"
+        ;;
+    ls)
+        [ -d "$path" ] || fail "not a directory: $path"
+        find "$path" -mindepth 1 -maxdepth 1 \
+            -printf '%y %m %u:%g %s %TY-%Tm-%TdT%TH:%TM %f\n' | sort -k 6
+        ;;
+    *)
+        die "action not allowed: $action"
+        ;;
+esac

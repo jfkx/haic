@@ -1,0 +1,53 @@
+#!/bin/bash
+# haic-logs – posledních N řádků logu povolených služeb.
+#
+# Použití: haic-logs <zdroj> [řádků]   (výchozí 100, max 2000)
+# Zdroje:
+#   journal:<služba>   journal služby (nginx, named, mariadb, phpX.Y-fpm, certbot)
+#   nginx:<soubor.log> soubor v /var/log/nginx (např. nginx:error.log)
+#   php-fpm:<X.Y>      /var/log/phpX.Y-fpm.log
+#   letsencrypt        /var/log/letsencrypt/letsencrypt.log
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-logs: $*" >&2; exit 2; }
+fail() { echo "haic-logs: $*" >&2; exit 1; }
+
+[ $# -ge 1 ] && [ $# -le 2 ] || die "usage: haic-logs <source> [lines]"
+src=$1
+n=${2:-100}
+[[ $n =~ ^[0-9]{1,4}$ ]] && [ "$n" -ge 1 ] && [ "$n" -le 2000 ] || die "lines must be 1..2000"
+
+tail_file() {
+    local dir=$1 file=$2 real
+    real=$(realpath -e -- "$dir/$file" 2>/dev/null) || fail "log not found: $dir/$file"
+    [[ $real == "$dir"/* ]] && [ -f "$real" ] || die "log not allowed: $dir/$file"
+    tail -n "$n" -- "$real"
+}
+
+case "$src" in
+    journal:*)
+        unit=${src#journal:}
+        case "$unit" in
+            nginx|named|mariadb|certbot|php[0-9].[0-9]-fpm) ;;
+            *) die "unit not allowed: $unit" ;;
+        esac
+        journalctl -u "$unit.service" -n "$n" --no-pager -o short-iso
+        ;;
+    nginx:*)
+        file=${src#nginx:}
+        [[ $file =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.log$ ]] || die "invalid nginx log name: $file"
+        tail_file /var/log/nginx "$file"
+        ;;
+    php-fpm:*)
+        ver=${src#php-fpm:}
+        [[ $ver =~ ^[0-9]\.[0-9]$ ]] || die "invalid php version: $ver"
+        tail_file /var/log "php$ver-fpm.log"
+        ;;
+    letsencrypt)
+        tail_file /var/log/letsencrypt letsencrypt.log
+        ;;
+    *)
+        die "source not allowed: $src"
+        ;;
+esac

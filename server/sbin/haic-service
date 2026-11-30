@@ -1,0 +1,63 @@
+#!/bin/bash
+# haic-service – stav, kontrola konfigurace a reload/restart povolených služeb.
+#
+# Použití: haic-service status|check|reload|restart <služba>
+# Služby:  nginx, named, mariadb, phpX.Y-fpm
+#
+# reload/restart vždy nejdřív zkontroluje konfiguraci a při chybě nic neudělá.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-service: $*" >&2; exit 2; }
+fail() { echo "haic-service: $*" >&2; exit 1; }
+
+[ $# -eq 2 ] || die "usage: haic-service status|check|reload|restart <service>"
+action=$1
+svc=$2
+
+case "$svc" in
+    nginx|named|mariadb) ;;
+    php[0-9].[0-9]-fpm) ;;
+    *) die "service not allowed: $svc" ;;
+esac
+
+case "$action" in
+    status|check|reload|restart) ;;
+    *) die "action not allowed: $action" ;;
+esac
+
+need() { command -v "$1" >/dev/null 2>&1 || fail "$1 not installed"; }
+
+check() {
+    case "$svc" in
+        nginx) need nginx; nginx -t ;;
+        named) need named-checkconf; named-checkconf -z ;;
+        mariadb) echo "mariadb: no config test available" ;;
+        php*-fpm)
+            local ver=${svc#php}
+            ver=${ver%-fpm}
+            need "php-fpm$ver"
+            "php-fpm$ver" -t
+            ;;
+    esac
+}
+
+case "$action" in
+    status)
+        systemctl show "$svc.service" \
+            -p LoadState -p ActiveState -p SubState -p UnitFileState \
+            -p MainPID -p ActiveEnterTimestamp -p NRestarts
+        echo "---"
+        systemctl status --no-pager --lines=15 "$svc.service" || true
+        ;;
+    check)
+        check
+        ;;
+    reload|restart)
+        if ! check; then
+            fail "config test failed, $action not performed"
+        fi
+        systemctl "$action" "$svc.service"
+        echo "$svc: $(systemctl is-active "$svc.service" || true)"
+        ;;
+esac

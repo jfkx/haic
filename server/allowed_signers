@@ -1,0 +1,8 @@
+# Veřejný klíč pro ověřování podpisu balíků helperů haic-*.
+# Formát (ssh-keygen ALLOWED SIGNERS):
+#   haic-release namespaces="haic-helpers" ssh-ed25519 AAAA... komentář
+#
+# Soukromý klíč je jen v GitHub Environment "helpers-release" (secret
+# HAIC_SIGNING_KEY) – nikdy v repozitáři ani v kontejneru s Claude Code.
+# Změna tohoto souboru se na servery dostane jen přes bootstrap (root).
+haic-release namespaces="haic-helpers" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP5zHofnWe4bryo4SqQtncKytk/IRNAjGUKpSxs0B8Lh haic-release

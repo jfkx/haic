@@ -1,0 +1,53 @@
+#!/bin/bash
+# haic-info – základní přehled o serveru ve formátu klíč=hodnota.
+#
+# Použití: haic-info
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+[ $# -eq 0 ] || { echo "usage: haic-info" >&2; exit 2; }
+
+kv() { printf '%s=%s\n' "$1" "$2"; }
+meminfo() { awk -v k="$1:" '$1 == k { print $2 }' /proc/meminfo; }
+
+. /etc/os-release
+kv hostname "$(hostname -f 2>/dev/null || hostname)"
+kv os "$PRETTY_NAME"
+kv kernel "$(uname -r)"
+kv uptime_s "$(cut -d. -f1 /proc/uptime)"
+kv load "$(cut -d' ' -f1-3 /proc/loadavg)"
+kv cpus "$(nproc)"
+kv mem_total_kb "$(meminfo MemTotal)"
+kv mem_available_kb "$(meminfo MemAvailable)"
+read -r total used avail < <(df -Pk / | awk 'NR == 2 { print $2, $3, $4 }')
+kv disk_root_total_kb "$total"
+kv disk_root_used_kb "$used"
+kv disk_root_avail_kb "$avail"
+manifest=/usr/local/lib/haic/MANIFEST
+kv helpers_version "$(sed -n 's/^version=//p' "$manifest" 2>/dev/null || true)"
+kv helpers_timestamp "$(sed -n 's/^timestamp=//p' "$manifest" 2>/dev/null || true)"
+
+# Verze klíčových balíčků (prázdné = nenainstalováno).
+pkgver() {
+    dpkg-query -W -f='${db:Status-Abbrev}|${Version}' "$1" 2>/dev/null \
+        | awk -F'|' '$1 ~ /^ii/ { print $2 }' || true
+}
+for p in nginx bind9 mariadb-server certbot python3-certbot-dns-rfc2136; do
+    kv "pkg.$p" "$(pkgver "$p")"
+done
+
+# Stav služeb, včetně všech nainstalovaných verzí PHP-FPM.
+services=(nginx named mariadb)
+for unit in /lib/systemd/system/php*-fpm.service; do
+    [ -e "$unit" ] || continue
+    name=${unit##*/}
+    services+=("${name%.service}")
+done
+for s in "${services[@]}"; do
+    load=$(systemctl show -p LoadState --value "$s.service" 2>/dev/null || echo unknown)
+    if [ "$load" = "loaded" ]; then
+        kv "svc.$s" "$(systemctl is-active "$s.service" 2>/dev/null || true)"
+    else
+        kv "svc.$s" "not-installed"
+    fi
+done

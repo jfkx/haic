@@ -1,0 +1,75 @@
+# Podepíše balík pomocných skriptů server/sbin/haic-* a zveřejní ho ve větvi
+# helpers-release, odkud ho haic nasazuje na servery (haic-update ověří podpis).
+#
+# Bezpečnost:
+# - Soukromý klíč je secret HAIC_SIGNING_KEY v Environment "helpers-release",
+#   které má povolené jen větev main (Deployment branches) a volitelně
+#   vyžaduje ruční schválení (Required reviewers).
+# - Do main se změny dostávají jen přes PR schválený člověkem.
+name: sign-helpers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "server/sbin/**"
+      - "scripts/build-bundle.sh"
+      - ".github/workflows/sign-helpers.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sign-helpers
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: helpers-release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build bundle
+        run: scripts/build-bundle.sh dist
+
+      - name: Sign bundle
+        env:
+          HAIC_SIGNING_KEY: ${{ secrets.HAIC_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$HAIC_SIGNING_KEY" ] || { echo "secret HAIC_SIGNING_KEY is not set"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/haic-signing-key"
+          printf '%s\n' "$HAIC_SIGNING_KEY" > "$key"
+          ssh-keygen -Y sign -f "$key" -n haic-helpers dist/bundle.tar
+          rm -f "$key"
+          ssh-keygen -Y verify -f server/allowed_signers -I haic-release \
+            -n haic-helpers -s dist/bundle.tar.sig < dist/bundle.tar
+
+      - name: Publish to helpers-release branch
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version=//p' dist/MANIFEST)
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rel="$RUNNER_TEMP/release"
+          if git ls-remote --exit-code --heads origin helpers-release >/dev/null; then
+            git fetch --depth=1 origin helpers-release
+            git worktree add -B helpers-release "$rel" FETCH_HEAD
+          else
+            git worktree add --orphan -b helpers-release "$rel"
+          fi
+          cp dist/bundle.tar dist/bundle.tar.sig dist/MANIFEST "$rel/"
+          cd "$rel"
+          git add bundle.tar bundle.tar.sig MANIFEST
+          if git diff --cached --quiet; then
+            echo "helpers $version already published"
+            exit 0
+          fi
+          git commit -m "helpers $version"
+          git push origin helpers-release

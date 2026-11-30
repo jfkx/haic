@@ -1,0 +1,49 @@
+#!/bin/bash
+# haic-pkg – stav a instalace balíčků z povoleného seznamu.
+#
+# Použití: haic-pkg status
+#          haic-pkg updates
+#          haic-pkg install <balíček>...
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive
+
+die() { echo "haic-pkg: $*" >&2; exit 2; }
+
+# Povolené balíčky (celý název musí odpovídat).
+ALLOWED_RE='^(nginx|nginx-common|libnginx-mod-[a-z0-9-]+|bind9|bind9-utils|bind9-dnsutils|bind9-doc|mariadb-server|mariadb-client|mariadb-backup|certbot|python3-certbot-dns-rfc2136|php[0-9]\.[0-9]-[a-z0-9]+|php-[a-z0-9]+|composer|curl|unzip)$'
+# Vzory pro výpis stavu.
+STATUS_PATTERNS=('nginx*' 'libnginx-mod-*' 'php*' 'bind9*' 'mariadb-*' 'certbot' 'python3-certbot*' 'composer')
+
+[ $# -ge 1 ] || die "usage: haic-pkg status|updates|install <pkg>..."
+action=$1
+shift
+
+case "$action" in
+    status)
+        [ $# -eq 0 ] || die "usage: haic-pkg status"
+        { dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package} ${Version}\n' \
+            "${STATUS_PATTERNS[@]}" 2>/dev/null || true; } \
+            | awk '$1 ~ /^ii/ { print $2, $3 }' | sort
+        ;;
+    updates)
+        [ $# -eq 0 ] || die "usage: haic-pkg updates"
+        apt-get update -qq
+        apt-get -s -q upgrade | awk '/^Inst / { print }'
+        ;;
+    install)
+        [ $# -ge 1 ] || die "usage: haic-pkg install <pkg>..."
+        for p in "$@"; do
+            [[ $p =~ $ALLOWED_RE ]] || die "package not allowed: $p"
+        done
+        apt-get update -q
+        apt-get install -y -q \
+            -o DPkg::Lock::Timeout=120 \
+            -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold \
+            -- "$@"
+        ;;
+    *)
+        die "action not allowed: $action"
+        ;;
+esac

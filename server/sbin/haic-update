@@ -1,0 +1,118 @@
+#!/bin/bash
+# haic-update – instalace podepsaného balíku pomocných skriptů haic-*.
+#
+# Použití: haic-update status
+#          haic-update install < balik.tar
+#
+# Na stdin přijde tar se dvěma soubory: bundle.tar (obsah: MANIFEST, sbin/haic-*)
+# a bundle.tar.sig (podpis `ssh-keygen -Y sign -n haic-helpers`). Balík se
+# nainstaluje jen tehdy, když podpis ověří klíč z allowed_signers a balík
+# není starší než nainstalovaná verze. Soubor allowed_signers se tímto
+# skriptem nikdy nemění – instaluje ho jen bootstrap (root, člověk).
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-update: $*" >&2; exit 2; }
+fail() { echo "haic-update: $*" >&2; exit 1; }
+
+# Testovací kořen je povolen jen pro neprivilegovaného uživatele (pod sudo
+# je uid 0 a proměnná se ignoruje).
+root=""
+if [ "$(id -u)" -ne 0 ] && [ -n "${HAIC_TEST_ROOT:-}" ]; then
+    root=$HAIC_TEST_ROOT
+fi
+SBIN=$root/usr/local/sbin
+LIB=$root/usr/local/lib/haic
+SIGNERS=$LIB/allowed_signers
+IDENTITY=haic-release
+NAMESPACE=haic-helpers
+MAX_SIZE=$((10 * 1024 * 1024))
+
+[ $# -eq 1 ] || die "usage: haic-update status|install"
+
+manifest_get() { awk -F= -v k="$1" '$1 == k { print substr($0, length(k) + 2); exit }' "$2"; }
+
+case "$1" in
+    status)
+        if [ -f "$LIB/MANIFEST" ]; then cat "$LIB/MANIFEST"; else echo "version=none"; fi
+        exit 0
+        ;;
+    install) ;;
+    *) die "usage: haic-update status|install" ;;
+esac
+
+[ -f "$SIGNERS" ] || fail "missing $SIGNERS (server not bootstrapped)"
+
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# 1) Načíst vstup do adresáře, kam uživatel nevidí (žádný TOCTOU).
+head -c $((MAX_SIZE + 1)) > "$work/in.tar"
+[ "$(stat -c %s "$work/in.tar")" -le "$MAX_SIZE" ] || fail "input too large"
+mkdir "$work/in"
+tar -xf "$work/in.tar" -C "$work/in" --no-same-owner --no-same-permissions \
+    bundle.tar bundle.tar.sig 2>/dev/null || fail "input must be a tar with bundle.tar and bundle.tar.sig"
+for f in bundle.tar bundle.tar.sig; do
+    [ -f "$work/in/$f" ] && [ ! -L "$work/in/$f" ] || fail "$f is not a regular file"
+done
+
+# 2) Ověřit podpis.
+if ! ssh-keygen -Y verify -f "$SIGNERS" -I "$IDENTITY" -n "$NAMESPACE" \
+        -s "$work/in/bundle.tar.sig" < "$work/in/bundle.tar" >"$work/verify.log" 2>&1; then
+    cat "$work/verify.log" >&2
+    fail "signature verification failed"
+fi
+
+# 3) Rozbalit a zkontrolovat obsah (od teď je obsah důvěryhodný, ale i tak
+#    hlídáme strukturu).
+mkdir "$work/b"
+tar -xf "$work/in/bundle.tar" -C "$work/b" --no-same-owner
+[ -f "$work/b/MANIFEST" ] || fail "bundle without MANIFEST"
+new_version=$(manifest_get version "$work/b/MANIFEST")
+new_ts=$(manifest_get timestamp "$work/b/MANIFEST")
+[[ $new_version =~ ^[0-9a-f]{7,40}$ ]] || fail "invalid version in MANIFEST: $new_version"
+[[ $new_ts =~ ^[0-9]{1,12}$ ]] || fail "invalid timestamp in MANIFEST: $new_ts"
+
+names=()
+for f in "$work/b"/*; do
+    case "${f##*/}" in MANIFEST|sbin) ;; *) fail "unexpected entry in bundle: ${f##*/}" ;; esac
+done
+for f in "$work/b/sbin"/*; do
+    name=${f##*/}
+    [[ $name =~ ^haic-[a-z]+$ ]] || fail "unexpected file in bundle: sbin/$name"
+    [ -f "$f" ] && [ ! -L "$f" ] || fail "not a regular file: sbin/$name"
+    bash -n "$f" || fail "syntax error in $name"
+    names+=("$name")
+done
+[ -f "$work/b/sbin/haic-update" ] || fail "bundle must contain haic-update"
+
+# 4) Ochrana proti návratu ke starší verzi.
+if [ -f "$LIB/MANIFEST" ]; then
+    old_version=$(manifest_get version "$LIB/MANIFEST")
+    old_ts=$(manifest_get timestamp "$LIB/MANIFEST")
+    if [ "$new_version" = "$old_version" ]; then
+        echo "version $new_version already installed"
+        exit 0
+    fi
+    if [[ $old_ts =~ ^[0-9]+$ ]] && [ "$new_ts" -lt "$old_ts" ]; then
+        fail "bundle $new_version (ts $new_ts) is older than installed $old_version (ts $old_ts)"
+    fi
+fi
+
+# 5) Instalace – atomicky (rename), aby běžící skripty nedostaly půl souboru.
+owner=()
+[ "$(id -u)" -eq 0 ] && owner=(-o root -g root)
+install -d "${owner[@]}" -m 755 "$SBIN" "$LIB"
+for name in "${names[@]}"; do
+    install "${owner[@]}" -m 755 "$work/b/sbin/$name" "$SBIN/.$name.new"
+    mv -f "$SBIN/.$name.new" "$SBIN/$name"
+done
+for f in "$SBIN"/haic-*; do
+    [ -e "$f" ] || continue
+    [ -e "$work/b/sbin/${f##*/}" ] || { rm -f "$f"; echo "removed ${f##*/}"; }
+done
+install "${owner[@]}" -m 644 "$work/b/MANIFEST" "$LIB/.MANIFEST.new"
+mv -f "$LIB/.MANIFEST.new" "$LIB/MANIFEST"
+
+echo "installed version $new_version: ${names[*]}"
