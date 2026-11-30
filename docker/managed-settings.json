@@ -1,5 +1,8 @@
 {
   "permissions": {
+    "additionalDirectories": [
+      "/etc/haic"
+    ],
     "deny": [
       "Bash(ssh:*)",
       "Bash(scp:*)",
