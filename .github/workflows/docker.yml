@@ -47,4 +47,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/home" && sudo chown 1000:1000 "$RUNNER_TEMP/home"
           docker run --rm -v "$RUNNER_TEMP/home:/home/haic" haic-controller:ci \
-            sh -c 'pwd; ls -A ~/controller; test -s ~/.ssh/id_ed25519.pub'
+            sh -c 'set -e; ls -A ~/controller; test -s ~/.ssh/id_ed25519.pub
+                   test -w ~/controller
+                   cd ~ && sh -x /usr/local/bin/claude --version 2>&1 | tee /dev/stderr \
+                     | grep -q "cd /home/haic/controller"'

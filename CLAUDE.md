@@ -125,6 +125,7 @@ docker/                     obraz provozního kontejneru (Dockerfile, entrypoint
 controller/                 CLAUDE.md a .mcp.json provozní instance (entrypoint je
                             kopíruje do ~/controller – pracovní adresář ve volume)
 docker/managed-settings.json  zákazy pro Claude Code v provozním kontejneru (ssh, ~/.ssh)
+docker/claude-wrapper.sh    `claude` spuštěný z ~ se přepne do ~/controller
 src/haic/config.py          konfigurace instance (HAIC_CONFIG, .env)
 src/haic/inventory.py       načtení a validace inventáře
 src/haic/remote.py          spouštění helperů přes ssh (+ parse klíč=hodnota)
