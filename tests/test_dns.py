@@ -1,0 +1,143 @@
+"""Testy helperu haic-dns: validace vstupů a náhled (HAIC_DNS_DRY_RUN=1).
+
+Náhled vypíše vygenerovanou zónu / skript pro nsupdate a na systém nesahá;
+pod sudo (uid 0) se proměnná ignoruje.
+"""
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+DNS = Path(__file__).resolve().parents[1] / "server" / "sbin" / "haic-dns"
+
+
+def run(*args: str, dry: bool = True) -> subprocess.CompletedProcess:
+    env = {**os.environ, "HAIC_DNS_DRY_RUN": "1" if dry else "0"}
+    return subprocess.run([str(DNS), *args], capture_output=True, text=True, env=env)
+
+
+def update_line(*args: str) -> str:
+    res = run(*args)
+    assert res.returncode == 0, res.stderr
+    lines = res.stdout.splitlines()
+    assert lines[0] == "server 127.0.0.1"
+    assert lines[-1] == "send"
+    return lines[2]
+
+
+@pytest.mark.parametrize(
+    "args, expected",
+    [
+        (("www", "A", "300", "192.0.2.1"), "update add www.example.cz. 300 IN A 192.0.2.1"),
+        (("@", "aaaa", "3600", "2001:DB8::1"), "update add example.cz. 3600 IN AAAA 2001:db8::1"),
+        (("@", "MX", "3600", "10", "Mail.Example.net."), "update add example.cz. 3600 IN MX 10 mail.example.net."),
+        (("_dmarc", "TXT", "3600", "v=DMARC1; p=none"), 'update add _dmarc.example.cz. 3600 IN TXT "v=DMARC1; p=none"'),
+        (("_sip._tcp", "SRV", "600", "10", "5", "5060", "sip.example.net"),
+         "update add _sip._tcp.example.cz. 600 IN SRV 10 5 5060 sip.example.net."),
+        (("@", "CAA", "3600", "0", "issue", "letsencrypt.org"), 'update add example.cz. 3600 IN CAA 0 issue "letsencrypt.org"'),
+        (("*.dev", "CNAME", "300", "www.example.cz"), "update add *.dev.example.cz. 300 IN CNAME www.example.cz."),
+        (("www.example.cz.", "A", "300", "192.0.2.1"), "update add www.example.cz. 300 IN A 192.0.2.1"),
+        (("example.cz.", "A", "300", "192.0.2.1"), "update add example.cz. 300 IN A 192.0.2.1"),
+        (("www.example", "A", "300", "192.0.2.1"), "update add www.example.example.cz. 300 IN A 192.0.2.1"),
+        (("@", "NS", "3600", "ns2.example.net"), "update add example.cz. 3600 IN NS ns2.example.net."),
+        (("_acme-challenge", "TXT", "60", "abc"), 'update add _acme-challenge.example.cz. 60 IN TXT "abc"'),
+    ],
+)
+def test_record_add(args, expected):
+    assert update_line("record-add", "example.cz", *args) == expected
+
+
+def test_long_txt_is_split():
+    line = update_line("record-add", "example.cz", "@", "TXT", "300", "a" * 600)
+    chunks = line.split(" IN TXT ", 1)[1].split(" ")
+    assert [len(c) for c in chunks] == [257, 257, 92]  # 255 + uvozovky
+
+
+def test_record_del():
+    assert update_line("record-del", "example.cz", "www", "A") == "update delete www.example.cz. IN A"
+    assert update_line("record-del", "example.cz", "www", "A", "192.0.2.1") == \
+        "update delete www.example.cz. IN A 192.0.2.1"
+
+
+def test_zone_add_outside_ns():
+    res = run("zone-add", "Example.CZ.", "ns1.example.net", "hostmaster@example.net")
+    assert res.returncode == 0, res.stderr
+    out = res.stdout
+    assert "@\tIN\tSOA\tns1.example.net. hostmaster.example.net. (" in out
+    assert "@\tIN\tNS\tns1.example.net." in out
+    assert 'zone "example.cz" {' in out
+    assert "grant haic-acme name _acme-challenge.example.cz. TXT;" in out
+    assert "allow-transfer { key haic-xfr; };" in out
+
+
+def test_zone_add_inside_ns_with_glue():
+    res = run("zone-add", "example.cz", "ns1.example.cz", "first.last@example.net",
+              "192.0.2.53", "2001:db8::53")
+    assert res.returncode == 0, res.stderr
+    assert "first\\.last.example.net." in res.stdout
+    assert "ns1\tIN\tA\t192.0.2.53" in res.stdout
+    assert "ns1\tIN\tAAAA\t2001:db8::53" in res.stdout
+
+
+@pytest.mark.skipif(shutil.which("named-checkzone") is None, reason="needs bind9-utils")
+def test_generated_zone_passes_named_checkzone(tmp_path):
+    res = run("zone-add", "example.cz", "ns1.example.cz", "hostmaster@example.cz", "192.0.2.53")
+    zone = res.stdout.split("\n--- ")[0]
+    (tmp_path / "z").write_text(zone + "\n")
+    subprocess.run(["named-checkzone", "example.cz", str(tmp_path / "z")], check=True)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("zone-add", "example", "ns1.example.net", "h@example.net"),            # bez TLD
+        ("zone-add", "-example.cz", "ns1.example.net", "h@example.net"),
+        ("zone-add", "ex_ample.cz", "ns1.example.net", "h@example.net"),
+        ("zone-add", "example.cz;", "ns1.example.net", "h@example.net"),
+        ("zone-add", "example.cz", "ns1 .example.net", "h@example.net"),
+        ("zone-add", "example.cz", "ns1.example.net", "not-an-email"),
+        ("zone-add", "example.cz", "ns1.example.net", "a\"b@example.net"),
+        ("zone-add", "example.cz", "ns1.example.cz", "h@example.net"),           # NS v zóně bez IP
+        ("zone-add", "example.cz", "ns1.example.net", "h@example.net", "192.0.2.1"),  # IP k cizímu NS
+        ("zone-add", "example.cz", "ns1.example.cz", "h@example.net", "999.1.1.1"),
+        ("zone-add", "example.cz"),
+        ("record-add", "example.cz", "www", "A", "300", "192.0.2.256"),
+        ("record-add", "example.cz", "www", "A", "300", "192.0.2.1", "extra"),
+        ("record-add", "example.cz", "www", "AAAA", "300", "192.0.2.1"),
+        ("record-add", "example.cz", "www", "A", "30", "192.0.2.1"),               # TTL < 60
+        ("record-add", "example.cz", "www", "A", "1h", "192.0.2.1"),
+        ("record-add", "example.cz", "www", "SOA", "300", "x"),
+        ("record-add", "example.cz", "www", "PTR", "300", "x.example.cz"),
+        ("record-add", "example.cz", "www", "TXT", "300", 'a"b'),
+        ("record-add", "example.cz", "www", "TXT", "300", "a\\b"),
+        ("record-add", "example.cz", "www", "TXT", "300", "a\nsend\nupdate delete example.cz."),
+        ("record-add", "example.cz", "www", "TXT", "300", "x" * 2049),
+        ("record-add", "example.cz", "www", "MX", "300", "70000", "mail.example.cz"),
+        ("record-add", "example.cz", "www", "CAA", "300", "0", "foo", "x"),
+        ("record-add", "example.cz", "www", "CAA", "300", "1", "issue", "x"),
+        ("record-add", "example.cz", "www", "CNAME", "300", "bad host"),
+        ("record-add", "example.cz", "w w", "A", "300", "192.0.2.1"),
+        ("record-add", "example.cz", "www.other.cz.", "A", "300", "192.0.2.1"),  # mimo zónu
+        ("record-add", "example.cz", "a.*.b", "A", "300", "192.0.2.1"),
+        ("record-add", "example.cz", "www", "A", "300"),
+        ("record-del", "example.cz", "www", "SOA"),
+        ("record-del", "example.cz", "www"),
+        ("zone-show", "../etc/passwd"),
+        ("zone-del", "example.cz", "extra"),
+        ("setup", "x"),
+        ("rndc", "stop"),
+        (),
+    ],
+)
+def test_rejects(args):
+    res = run(*args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+    assert res.stderr
+
+
+def test_dry_run_ignored_for_setup_and_zone_del():
+    assert run("setup").returncode == 2
+    assert run("zone-del", "example.cz").returncode == 2

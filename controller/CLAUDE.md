@@ -43,6 +43,18 @@ přes PR).
 - Tajné údaje (hesla, klíče, TSIG secrety) nikdy nevypisuj ani neukládej
   do poznámek.
 
+## DNS (role dns-primary)
+
+1. `dns_setup` – jednou na serveru: autoritativní režim (bez rekurze), TSIG
+   klíče, catalog zone. Před ním nikdy neotevírej port 53.
+2. `dns_zone_add` → `dns_record_add` / `dns_record_delete`; ověř přes
+   `dns_zone_show`. Sériová čísla řeší bind sám.
+3. Port 53 (`firewall_allow dns`) až po nastavení a s potvrzením uživatele.
+- TSIG klíče jsou jen na serveru a nikdy se nevypisují. `haic-acme` smí
+  měnit jen `TXT _acme-challenge.<zóna>` (DNS-01 i pro wildcard).
+- `dns_zone_delete` zónu vyřadí z provozu (data se archivují) – jen po
+  výslovném potvrzení.
+
 ## Architektura v kostce
 
 - Role serverů: `web` (nginx), `php` (PHP-FPM), `db` (MariaDB),
