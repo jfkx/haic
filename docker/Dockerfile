@@ -39,15 +39,20 @@ RUN UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy \
 
 RUN groupadd -g "${HAIC_GID}" haic \
     && useradd -m -u "${HAIC_UID}" -g "${HAIC_GID}" -s /bin/bash haic \
-    && install -d -o haic -g haic -m 755 /etc/haic
+    && install -d -o haic -g haic -m 755 /etc/haic /home/haic/controller
 
 COPY docker/entrypoint.sh /usr/local/bin/haic-entrypoint
+# Zákazy pro Claude Code s nejvyšší prioritou (nejdou přebít uživatelským ani
+# projektovým nastavením) – soubor patří rootovi.
+COPY docker/managed-settings.json /etc/claude-code/managed-settings.json
 
 ENV HAIC_CONFIG=/etc/haic \
     DISABLE_AUTOUPDATER=1 \
     PATH=/opt/haic/.venv/bin:$PATH
 
 USER haic
-WORKDIR /opt/haic/controller
+# Pracovní adresář je ve volume (Claude Code do něj ukládá volby, např.
+# schválení MCP serveru); CLAUDE.md a .mcp.json do něj kopíruje entrypoint.
+WORKDIR /home/haic/controller
 ENTRYPOINT ["/usr/local/bin/haic-entrypoint"]
 CMD ["sleep", "infinity"]
