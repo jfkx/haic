@@ -1,7 +1,7 @@
 [project]
 name = "haic"
 version = "0.1.0"
-description = "Hosting AI Controller – MCP server pro správu webhostingových serverů"
+description = "Hosting AI Controller – MCP server for managing webhosting servers"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

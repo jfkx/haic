@@ -1,11 +1,11 @@
 #!/bin/bash
-# haic-read – čtení konfigurace spravovaných služeb (jen povolené adresáře).
+# haic-read – reading configuration of the managed services (allowed paths only).
 #
-# Použití: haic-read cat <soubor>
-#          haic-read ls <adresář>
+# Usage: haic-read cat <file>
+#        haic-read ls <directory>
 #
-# Soubory s klíči a hesly se nevydávají vůbec, v ostatních se tajné hodnoty
-# (TSIG secret, password = ...) nahrazují textem <redacted>.
+# Files with keys and passwords are never returned; in other files secret
+# values (TSIG secret, password = ...) are replaced with <redacted>.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 

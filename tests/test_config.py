@@ -5,7 +5,7 @@ from haic import config
 
 def test_parse_env_file():
     text = """
-# komentář
+# comment
 HAIC_INSTANCE=prod
 export HAIC_CONFIG="/etc/haic prod"
 EMPTY=
@@ -28,13 +28,13 @@ def test_parse_env_file_invalid(text):
 def test_load_from_env_file(tmp_path):
     cfg = tmp_path / "cfg"
     cfg.mkdir()
-    (cfg / "notes.md").write_text("  pozor na web1  \n")
+    (cfg / "notes.md").write_text("  careful with web1  \n")
     envf = tmp_path / "haic.env"
     envf.write_text(f"HAIC_INSTANCE=test\nHAIC_CONFIG={cfg}\n")
     s = config.load({"HAIC_ENV_FILE": str(envf)})
     assert s.instance == "test"
     assert s.inventory_path == cfg / "inventory.yaml"
-    assert s.notes() == "pozor na web1"
+    assert s.notes() == "careful with web1"
 
 
 def test_environment_overrides_file(tmp_path):

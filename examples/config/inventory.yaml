@@ -1,24 +1,24 @@
-# Příklad inventáře ovládací instance haic.
-# Skutečný inventář patří do $HAIC_CONFIG/inventory.yaml (mimo git).
+# Example inventory of a haic controller instance.
+# The real inventory belongs to $HAIC_CONFIG/inventory.yaml (outside git).
 #
-# Role:
+# Roles:
 #   web            nginx
 #   php            PHP-FPM
 #   db             MariaDB
-#   dns-primary    bind9 primary (dynamic update pro ACME, zdroj replikace)
-#   dns-secondary  bind9 secondary (zóny replikované z primary přes TSIG)
-#   acme           certbot (Let's Encrypt, DNS-01 přes RFC2136)
+#   dns-primary    bind9 primary (dynamic updates for ACME, replication source)
+#   dns-secondary  bind9 secondary (zones replicated from the primary via TSIG)
+#   acme           certbot (Let's Encrypt, DNS-01 via RFC2136)
 #
-# Tajné údaje sem nepatří.
+# No secrets here.
 
 servers:
   web1:
     host: web1.example.com
     user: haic
     roles: [web, php, db, dns-primary, acme]
-    notes: Hlavní hostingový server.
-    # Jednorázový root přístup pro bootstrap (scripts/bootstrap-server.sh),
-    # spouští ho vždy člověk.
+    notes: Main hosting server.
+    # One-time root access for bootstrap (scripts/bootstrap-server.sh),
+    # always run by a human.
     bootstrap:
       ssh: admin@web1.example.com
       method: sudo

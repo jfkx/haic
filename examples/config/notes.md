@@ -1,7 +1,7 @@
 # Instance example
 
-Pokyny specifické pro tuto instanci. MCP server je přidává do svých
-instrukcí a Claude je čte na začátku práce.
+Instance-specific notes. The MCP server adds them to its instructions and
+Claude reads them before working with the servers.
 
-- web1: hlavní hostingový server, údržbové okno ne 2:00–4:00.
-- ns2: secondary DNS, zóny se replikují z web1 (catalog zones).
+- web1: main hosting server, no maintenance between 2:00 and 4:00.
+- ns2: secondary DNS, zones are replicated from web1 (catalog zones).

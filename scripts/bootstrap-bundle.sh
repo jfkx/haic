@@ -1,10 +1,10 @@
 #!/bin/bash
-# Sestaví tar pro server/bootstrap.sh: bootstrap.sh, authorized_keys,
-# allowed_signers a podepsaný balík helperů z větve helpers-release.
+# Builds the tar for server/bootstrap.sh: bootstrap.sh, authorized_keys,
+# allowed_signers and the signed helper bundle from the helpers-release branch.
 #
-# Použití: scripts/bootstrap-bundle.sh <výstup.tar> [veřejný-klíč]
-#   veřejný klíč = klíč, kterým se kontejner přihlašuje jako haic
-#   (výchozí ~/.ssh/id_ed25519.pub)
+# Usage: scripts/bootstrap-bundle.sh <out.tar> [public-keys]
+#   public-keys = file with the key(s) used to log in as haic
+#   (default ~/.ssh/id_ed25519.pub)
 set -euo pipefail
 
 [ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: $0 <out.tar> [pubkey]" >&2; exit 2; }

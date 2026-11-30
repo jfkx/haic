@@ -14,7 +14,7 @@ def test_ssh_argv_quotes_arguments():
     assert argv[argv.index("-p") + 1] == "2222"
     assert argv[argv.index("-l") + 1] == "haic"
     assert argv[-2] == "--"
-    # vzdálený shell dostane přesně tyto argumenty
+    # the remote shell gets exactly these arguments
     assert shlex.split(argv[-1]) == ["sudo", "-n", "/usr/local/sbin/haic-read", "cat", "/etc/x; id"]
 
 

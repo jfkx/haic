@@ -1,7 +1,7 @@
-"""Testy podepsaných aktualizací helperů (haic-update, build-bundle.sh, release).
+"""Tests of signed helper updates (haic-update, build-bundle.sh, release).
 
-haic-update běží jako neprivilegovaný uživatel s HAIC_TEST_ROOT, takže
-instaluje do dočasného adresáře místo /usr/local.
+haic-update runs as an unprivileged user with HAIC_TEST_ROOT, so it installs
+into a temporary directory instead of /usr/local.
 """
 
 import io

@@ -1,18 +1,18 @@
-"""Konfigurace ovládací instance haic.
+"""Configuration of a haic controller instance.
 
-Repozitář obsahuje jen obecný kód. Vše, co patří konkrétní instanci (servery,
-poznámky, přístupy), je mimo git v adresáři HAIC_CONFIG:
+The repository holds only generic code. Everything that belongs to a
+specific instance (servers, notes, access) lives outside git in HAIC_CONFIG:
 
-    $HAIC_CONFIG/inventory.yaml   servery a role (povinné)
-    $HAIC_CONFIG/notes.md         pokyny pro Claude specifické pro instanci (volitelné)
+    $HAIC_CONFIG/inventory.yaml   servers and roles (required)
+    $HAIC_CONFIG/notes.md         instance-specific notes for Claude (optional)
 
-Proměnné prostředí (předává je Docker přes --env-file, nebo se načtou ze
-souboru HAIC_ENV_FILE, výchozí <repo>/.env):
+Environment variables (passed by Docker via --env-file, or read from the
+file HAIC_ENV_FILE, default <repo>/.env):
 
-    HAIC_INSTANCE   název instance (výchozí "default")
-    HAIC_CONFIG     adresář s konfigurací instance (povinné)
+    HAIC_INSTANCE   instance name (default "default")
+    HAIC_CONFIG     directory with the instance configuration (required)
 
-Proměnné z prostředí mají přednost před souborem.
+Variables from the environment take precedence over the file.
 """
 
 from __future__ import annotations
@@ -33,8 +33,8 @@ class ConfigError(ValueError):
 
 
 def parse_env_file(text: str) -> dict[str, str]:
-    """Jednoduchý formát KEY=VALUE (kompatibilní s docker --env-file);
-    prázdné řádky a # komentáře se ignorují, hodnota může být v uvozovkách."""
+    """Simple KEY=VALUE format (compatible with docker --env-file); empty
+    lines and # comments are ignored, values may be quoted."""
     result: dict[str, str] = {}
     for n, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
@@ -74,7 +74,7 @@ class Settings:
 
 
 def environment(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Proměnné prostředí doplněné o hodnoty z env souboru."""
+    """Environment variables completed with values from the env file."""
     env = dict(os.environ if env is None else env)
     explicit = env.get("HAIC_ENV_FILE")
     path = Path(explicit) if explicit else REPO / ".env"

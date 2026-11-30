@@ -1,7 +1,7 @@
 #!/bin/bash
-# haic-info – základní přehled o serveru ve formátu klíč=hodnota.
+# haic-info – basic server overview as key=value.
 #
-# Použití: haic-info
+# Usage: haic-info
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -27,7 +27,7 @@ manifest=/usr/local/lib/haic/MANIFEST
 kv helpers_version "$(sed -n 's/^version=//p' "$manifest" 2>/dev/null || true)"
 kv helpers_timestamp "$(sed -n 's/^timestamp=//p' "$manifest" 2>/dev/null || true)"
 
-# Verze klíčových balíčků (prázdné = nenainstalováno).
+# Versions of key packages (empty = not installed).
 pkgver() {
     dpkg-query -W -f='${db:Status-Abbrev}|${Version}' "$1" 2>/dev/null \
         | awk -F'|' '$1 ~ /^ii/ { print $2 }' || true
@@ -36,7 +36,7 @@ for p in nginx bind9 mariadb-server certbot python3-certbot-dns-rfc2136; do
     kv "pkg.$p" "$(pkgver "$p")"
 done
 
-# Stav služeb, včetně všech nainstalovaných verzí PHP-FPM.
+# Service states, including all installed PHP-FPM versions.
 services=(nginx named mariadb)
 for unit in /lib/systemd/system/php*-fpm.service; do
     [ -e "$unit" ] || continue

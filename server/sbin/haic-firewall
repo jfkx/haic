@@ -1,14 +1,15 @@
 #!/bin/bash
-# haic-firewall – otevírání portů spravovaných služeb ve ufw.
+# haic-firewall – opening ports of the managed services in ufw.
 #
-# Použití: haic-firewall status
-#          haic-firewall allow  <služba> [from <adresa/prefix>]
-#          haic-firewall remove <služba> [from <adresa/prefix>]
+# Usage: haic-firewall status
+#        haic-firewall allow  <service> [from <address/prefix>]
+#        haic-firewall remove <service> [from <address/prefix>]
 #
-# Služby: http (80/tcp), https (443/tcp), dns (53/tcp + 53/udp)
+# Services: http (80/tcp), https (443/tcp), dns (53/tcp + 53/udp)
 #
-# Helper mění jen vlastní pravidla označená komentářem "haic:<služba>:<zdroj>".
-# Nikdy nesahá na SSH, výchozí politiku ani nezapíná/nevypíná ufw.
+# The helper changes only its own rules, tagged with the comment
+# "haic:<service>:<source>". It never touches SSH or the default policy and
+# never enables/disables ufw.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -50,7 +51,7 @@ esac
 command -v ufw >/dev/null || fail "ufw not installed"
 tag="haic:$service:$src"
 
-# Číslo prvního pravidla s komentářem přesně "# <tag>" (nebo nic).
+# Number of the first rule with exactly the comment "# <tag>" (or nothing).
 rule_number() {
     ufw status numbered | awk -v t="# $tag" '
         { sub(/[ \t]+$/, "") }

@@ -47,12 +47,12 @@ servers:
 @pytest.mark.parametrize(
     "text",
     [
-        "servers: {a: {roles: [web]}}",  # chybí host
+        "servers: {a: {roles: [web]}}",  # missing host
         "servers: {a: {host: 'x; rm -rf /'}}",
         "servers: {a: {host: x, roles: [mail]}}",
         "servers: {a: {host: x, port: 0}}",
         "servers: {a: {host: x, user: 'root;id'}}",
-        "servers: {a: {host: x, password: secret}}",  # neznámý klíč
+        "servers: {a: {host: x, password: secret}}",  # unknown key
         "servers: {'A b': {host: x}}",
         "servers: [a, b]",
     ],

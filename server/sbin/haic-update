@@ -1,22 +1,23 @@
 #!/bin/bash
-# haic-update – instalace podepsaného balíku pomocných skriptů haic-*.
+# haic-update – installs a signed bundle of the haic-* helper scripts.
 #
-# Použití: haic-update status
-#          haic-update install < balik.tar
+# Usage: haic-update status
+#        haic-update install < payload.tar
 #
-# Na stdin přijde tar se dvěma soubory: bundle.tar (obsah: MANIFEST, sbin/haic-*)
-# a bundle.tar.sig (podpis `ssh-keygen -Y sign -n haic-helpers`). Balík se
-# nainstaluje jen tehdy, když podpis ověří klíč z allowed_signers a balík
-# není starší než nainstalovaná verze. Soubor allowed_signers se tímto
-# skriptem nikdy nemění – instaluje ho jen bootstrap (root, člověk).
+# stdin is a tar with two files: bundle.tar (contents: MANIFEST, sbin/haic-*)
+# and bundle.tar.sig (signature from `ssh-keygen -Y sign -n haic-helpers`).
+# The bundle is installed only if the signature verifies against a key in
+# allowed_signers and the bundle is not older than the installed version.
+# allowed_signers is never changed by this script – only bootstrap (root,
+# a human) installs it.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 die() { echo "haic-update: $*" >&2; exit 2; }
 fail() { echo "haic-update: $*" >&2; exit 1; }
 
-# Testovací kořen je povolen jen pro neprivilegovaného uživatele (pod sudo
-# je uid 0 a proměnná se ignoruje).
+# The test root is honoured only for an unprivileged user (under sudo the
+# uid is 0 and the variable is ignored).
 root=""
 if [ "$(id -u)" -ne 0 ] && [ -n "${HAIC_TEST_ROOT:-}" ]; then
     root=$HAIC_TEST_ROOT
@@ -47,7 +48,7 @@ umask 077
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# 1) Načíst vstup do adresáře, kam uživatel nevidí (žádný TOCTOU).
+# 1) Read the input into a directory the caller cannot see (no TOCTOU).
 head -c $((MAX_SIZE + 1)) > "$work/in.tar"
 [ "$(stat -c %s "$work/in.tar")" -le "$MAX_SIZE" ] || fail "input too large"
 mkdir "$work/in"
@@ -57,15 +58,15 @@ for f in bundle.tar bundle.tar.sig; do
     [ -f "$work/in/$f" ] && [ ! -L "$work/in/$f" ] || fail "$f is not a regular file"
 done
 
-# 2) Ověřit podpis.
+# 2) Verify the signature.
 if ! ssh-keygen -Y verify -f "$SIGNERS" -I "$IDENTITY" -n "$NAMESPACE" \
         -s "$work/in/bundle.tar.sig" < "$work/in/bundle.tar" >"$work/verify.log" 2>&1; then
     cat "$work/verify.log" >&2
     fail "signature verification failed"
 fi
 
-# 3) Rozbalit a zkontrolovat obsah (od teď je obsah důvěryhodný, ale i tak
-#    hlídáme strukturu).
+# 3) Unpack and check the contents (trusted from now on, but the structure
+#    is still checked).
 mkdir "$work/b"
 tar -xf "$work/in/bundle.tar" -C "$work/b" --no-same-owner
 [ -f "$work/b/MANIFEST" ] || fail "bundle without MANIFEST"
@@ -87,7 +88,7 @@ for f in "$work/b/sbin"/*; do
 done
 [ -f "$work/b/sbin/haic-update" ] || fail "bundle must contain haic-update"
 
-# 4) Ochrana proti návratu ke starší verzi.
+# 4) Rollback protection.
 if [ -f "$LIB/MANIFEST" ]; then
     old_version=$(manifest_get version "$LIB/MANIFEST")
     old_ts=$(manifest_get timestamp "$LIB/MANIFEST")
@@ -100,7 +101,7 @@ if [ -f "$LIB/MANIFEST" ]; then
     fi
 fi
 
-# 5) Instalace – atomicky (rename), aby běžící skripty nedostaly půl souboru.
+# 5) Install atomically (rename) so running scripts never see half a file.
 owner=()
 [ "$(id -u)" -eq 0 ] && owner=(-o root -g root)
 install -d "${owner[@]}" -m 755 "$SBIN" "$LIB"

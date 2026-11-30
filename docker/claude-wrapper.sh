@@ -1,7 +1,8 @@
 #!/bin/sh
-# claude v provozním kontejneru: spuštěno z domovského adresáře (výchozí
-# adresář `docker exec`) se přepne do ~/controller – tam je CLAUDE.md,
-# .mcp.json a lokální volby Claude Code. Jinak se chová jako claude.
+# claude in the controller container: when started from the home directory
+# (the default directory of `docker exec`) it switches to ~/controller, where
+# CLAUDE.md, .mcp.json and the local Claude Code settings live. Otherwise it
+# behaves like claude.
 if [ -d "$HOME/controller" ] && [ "$(pwd -P)" = "$(cd "$HOME" && pwd -P)" ]; then
     cd "$HOME/controller" || exit 1
 fi

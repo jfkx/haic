@@ -1,16 +1,17 @@
-# Ovládací instance haic – vzor nasazení.
+# haic controller instance – deployment template.
 #
-# Zkopíruj tento adresář mimo repozitář (např. ~/haic-<instance>/), uprav
-# .env (vzor env.example) a připrav podadresáře:
-#   config/inventory.yaml, config/notes.md   konfigurace instance
-#   home/                                    přihlášení Claude Code, SSH klíč
-# Oba adresáře musí patřit uživateli s UID/GID z .env (výchozí: tvoje id -u/-g).
+# Copy this directory outside the repository (e.g. ~/haic-<instance>/), edit
+# .env (template env.example) and create the subdirectories:
+#   config/inventory.yaml, config/notes.md   instance configuration
+#   home/                                    Claude Code login, SSH key
+# Both directories must belong to the user with UID/GID from .env (usually
+# your own id -u / id -g).
 #
-#   docker compose up -d --build            build z veřejného repozitáře + start
-#   docker compose logs haic                 vypíše veřejný SSH klíč instance
-#   docker compose exec haic claude          práce s instancí
+#   docker compose up -d --build            build from the public repository + start
+#   docker compose logs haic                 prints the instance public SSH key
+#   docker compose exec haic claude          work with the instance
 #
-# Aktualizace haic: docker compose build --pull --no-cache && docker compose up -d
+# Updating haic: docker compose build --pull --no-cache && docker compose up -d
 services:
   haic:
     build:

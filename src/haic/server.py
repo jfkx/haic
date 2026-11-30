@@ -1,8 +1,9 @@
-"""MCP server haic – čtecí nástroje pro správu webhostingových serverů (fáze 1).
+"""haic MCP server – tools for managing webhosting servers.
 
-Všechny operace na serverech běží přes pomocné skripty /usr/local/sbin/haic-*
-(viz server/sbin/), které samy validují vstupy. Tento server jen vybírá cíl
-z inventáře a předává argumenty.
+Every operation on a server runs through the helper scripts
+/usr/local/sbin/haic-* (see server/sbin/), which validate their inputs
+themselves. This server only picks the target from the inventory and passes
+the arguments on.
 """
 
 from __future__ import annotations
@@ -16,24 +17,24 @@ from mcp.types import ToolAnnotations
 from . import config, inventory, release, remote
 
 BASE_INSTRUCTIONS = """\
-Správa webhostingových serverů (nginx, PHP-FPM, bind9, MariaDB, certbot) na Debianu 13.
-Servery a jejich role jsou v inventáři – začni nástrojem list_servers.
-Služby: nginx, named, mariadb, phpX.Y-fpm (např. php8.4-fpm).
-Zápisové nástroje: helpers_update, package_install, firewall_*, dns_setup,
-dns_zone_add/delete, dns_record_add/delete; ostatní jsou jen pro čtení.
+Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on Debian 13.
+Servers and their roles are in the inventory – start with list_servers.
+Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
+Write tools: helpers_update, package_install, firewall_*, dns_setup,
+dns_zone_add/delete, dns_record_add/delete; all others are read-only.
 """
 
 
 def _instructions() -> str:
-    """Obecné pokyny + název a poznámky instance (notes.md z HAIC_CONFIG)."""
+    """General instructions + instance name and notes (notes.md from HAIC_CONFIG)."""
     try:
         settings = config.load()
     except config.ConfigError as e:
-        return BASE_INSTRUCTIONS + f"\nPOZOR: konfigurace instance chybí: {e}\n"
-    text = BASE_INSTRUCTIONS + f"\nInstance: {settings.instance} (konfigurace {settings.config_dir})\n"
+        return BASE_INSTRUCTIONS + f"\nWARNING: instance configuration missing: {e}\n"
+    text = BASE_INSTRUCTIONS + f"\nInstance: {settings.instance} (config {settings.config_dir})\n"
     notes = settings.notes()
     if notes:
-        text += f"\n## Poznámky k instanci\n\n{notes}\n"
+        text += f"\n## Instance notes\n\n{notes}\n"
     return text
 
 
@@ -62,13 +63,13 @@ async def _helper(
 def _error(res: remote.Result) -> ToolError:
     msg = res.stderr.strip() or res.stdout.strip() or "no output"
     if "sudo: a password is required" in msg:
-        msg += (" (helper není na serveru nasazený nebo není v sudoers –"
-                " nasazení: scripts/deploy-helpers.sh)")
+        msg += (" (helper not deployed on the server or not in sudoers –"
+                " bootstrap the server, then helpers_update)")
     return ToolError(f"exit code {res.rc}: {msg}")
 
 
 def _text(res: remote.Result) -> str:
-    """Výstup pro nástroje vracející text; chyba skriptu = chyba nástroje."""
+    """Output for text tools; a helper failure is a tool error."""
     if not res.ok:
         raise _error(res)
     out = res.stdout
@@ -79,7 +80,7 @@ def _text(res: remote.Result) -> str:
 
 @mcp.tool(annotations=READ_ONLY)
 def list_servers(role: str | None = None) -> list[dict]:
-    """Seznam serverů z inventáře, volitelně jen s danou rolí
+    """Servers from the inventory, optionally only those with a role
     (web, php, db, dns-primary, dns-secondary, acme)."""
     try:
         inv = inventory.load()
@@ -91,8 +92,8 @@ def list_servers(role: str | None = None) -> list[dict]:
 
 @mcp.tool(annotations=READ_ONLY)
 async def server_info(server: str) -> dict:
-    """Přehled serveru: OS, zátěž, paměť, disk, verze klíčových balíčků,
-    stav služeb a verze nasazených skriptů haic-*."""
+    """Server overview: OS, load, memory, disk, versions of key packages,
+    service states and the deployed haic-* helpers version."""
     res = await _helper(server, "haic-info")
     if not res.ok:
         raise _error(res)
@@ -101,8 +102,8 @@ async def server_info(server: str) -> dict:
 
 @mcp.tool(annotations=READ_ONLY)
 async def overview(role: str | None = None) -> dict:
-    """server_info pro všechny servery (nebo servery s rolí) najednou.
-    Nedostupný server vrátí místo údajů klíč 'error'."""
+    """server_info for all servers (or those with a role) at once.
+    An unreachable server returns an 'error' key instead of data."""
     servers = list_servers(role)
 
     async def one(name: str) -> dict:
@@ -117,65 +118,67 @@ async def overview(role: str | None = None) -> dict:
 
 @mcp.tool(annotations=READ_ONLY)
 async def service_status(server: str, service: str) -> str:
-    """Stav systemd služby (nginx, named, mariadb, phpX.Y-fpm)."""
+    """State of a systemd service (nginx, named, mariadb, phpX.Y-fpm)."""
     return _text(await _helper(server, "haic-service", "status", service))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def config_test(server: str, service: str) -> str:
-    """Kontrola konfigurace služby bez reloadu (nginx -t, named-checkconf -z,
-    php-fpmX.Y -t). Při chybné konfiguraci vrátí chybu s výpisem."""
+    """Configuration test of a service without reloading (nginx -t,
+    named-checkconf -z, php-fpmX.Y -t). An invalid configuration returns an
+    error with the output."""
     return _text(await _helper(server, "haic-service", "check", service))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def read_file(server: str, path: str) -> str:
-    """Obsah konfiguračního souboru. Povolené adresáře: /etc/nginx, /etc/php,
+    """Content of a configuration file. Allowed paths: /etc/nginx, /etc/php,
     /etc/bind, /etc/mysql, /etc/letsencrypt/renewal, /var/lib/bind,
-    /var/cache/bind. Soubory s klíči se nevydávají, hesla a TSIG secrety
-    jsou nahrazené <redacted>."""
+    /var/cache/bind, /etc/nftables.conf, /etc/nftables.d, /etc/ufw,
+    /var/backups/haic/dns. Key files are never returned; passwords and TSIG
+    secrets are replaced with <redacted>."""
     return _text(await _helper(server, "haic-read", "cat", path))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def list_dir(server: str, path: str) -> str:
-    """Výpis adresáře v povolených cestách (viz read_file). Sloupce: typ,
-    práva, vlastník:skupina, velikost, čas změny, jméno."""
+    """Directory listing within the allowed paths (see read_file). Columns:
+    type, mode, owner:group, size, mtime, name."""
     return _text(await _helper(server, "haic-read", "ls", path))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def tail_log(server: str, source: str, lines: int = 100) -> str:
-    """Posledních N řádků logu (max 2000). Zdroje:
-    journal:<služba> (nginx, named, mariadb, certbot, phpX.Y-fpm),
-    nginx:<soubor.log> (např. nginx:error.log), php-fpm:<X.Y>, letsencrypt."""
+    """Last N lines of a log (max 2000). Sources:
+    journal:<service> (nginx, named, mariadb, certbot, phpX.Y-fpm),
+    nginx:<file.log> (e.g. nginx:error.log), php-fpm:<X.Y>, letsencrypt."""
     return _text(await _helper(server, "haic-logs", source, str(lines)))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def package_status(server: str) -> str:
-    """Nainstalované balíčky spravovaných služeb (jméno verze)."""
+    """Installed packages of the managed services (name version)."""
     return _text(await _helper(server, "haic-pkg", "status"))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def package_updates(server: str) -> str:
-    """Dostupné aktualizace balíčků (apt-get -s upgrade, nic neinstaluje)."""
+    """Available package updates (apt-get -s upgrade, installs nothing)."""
     return _text(await _helper(server, "haic-pkg", "updates", timeout=180))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def listening_ports(server: str) -> str:
-    """Naslouchající TCP/UDP sockety a procesy (ss -tulpn). Sloupce: protokol,
-    stav, recv-q, send-q, lokální adresa:port, vzdálená adresa, proces."""
+    """Listening TCP/UDP sockets and processes (ss -tulpn). Columns: protocol,
+    state, recv-q, send-q, local address:port, peer address, process."""
     return _text(await _helper(server, "haic-net", "listen"))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def firewall_rules(server: str) -> str:
-    """Pravidla firewallu: ufw status verbose, stav nftables.service,
-    nft list ruleset (včetně pravidel Dockeru) a případná legacy iptables
-    pravidla. Uložená konfigurace: read_file /etc/nftables.conf, /etc/ufw/."""
+    """Firewall rules: ufw status verbose, nftables.service state,
+    nft list ruleset (including Docker rules) and legacy iptables rules if
+    any. Saved configuration: read_file /etc/nftables.conf, /etc/ufw/."""
     return _text(await _helper(server, "haic-net", "firewall"))
 
 
@@ -185,27 +188,28 @@ DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorl
 
 @mcp.tool(annotations=WRITE)
 async def firewall_allow(server: str, service: str, source: str | None = None) -> str:
-    """Povolí ve ufw příchozí provoz pro službu: http (80/tcp), https (443/tcp),
-    dns (53/tcp+udp). Volitelně jen ze zdrojové adresy/prefixu (např. IP
-    secondary DNS). SSH a výchozí politiku tento nástroj nemění."""
+    """Allow incoming traffic in ufw for a service: http (80/tcp),
+    https (443/tcp), dns (53/tcp+udp). Optionally only from a source
+    address/prefix (e.g. the secondary DNS IP). Never changes SSH or the
+    default policy."""
     args = ["allow", service] + (["from", source] if source else [])
     return _text(await _helper(server, "haic-firewall", *args))
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def firewall_remove(server: str, service: str, source: str | None = None) -> str:
-    """Odebere pravidlo ufw přidané přes firewall_allow (stejná služba a zdroj).
-    Služba pak přestane být zvenku dostupná."""
+    """Remove a ufw rule added by firewall_allow (same service and source).
+    The service is then no longer reachable from outside."""
     args = ["remove", service] + (["from", source] if source else [])
     return _text(await _helper(server, "haic-firewall", *args))
 
 
 @mcp.tool(annotations=WRITE)
 async def package_install(server: str, packages: list[str]) -> str:
-    """Nainstaluje balíčky z povoleného seznamu (nginx, php8.4-*, bind9*,
-    mariadb-*, certbot, python3-certbot-dns-rfc2136, …) přes apt. Debian
-    nainstalované služby rovnou spustí – před otevřením portů (firewall_allow)
-    jsou zvenku nedostupné."""
+    """Install packages from the allowlist (nginx, php8.4-*, bind9*,
+    mariadb-*, certbot, python3-certbot-dns-rfc2136, …) via apt. Debian starts
+    installed services right away – they are unreachable from outside until
+    a port is opened (firewall_allow)."""
     if not packages:
         raise ToolError("no packages given")
     return _text(await _helper(server, "haic-pkg", "install", *packages, timeout=900))
@@ -213,22 +217,22 @@ async def package_install(server: str, packages: list[str]) -> str:
 
 @mcp.tool(annotations=WRITE)
 async def dns_setup(server: str) -> str:
-    """Jednorázové (idempotentní) nastavení bind9 jako autoritativního serveru
-    na serveru s rolí dns-primary: vypne rekurzi, vygeneruje TSIG klíče
-    (haic-ddns, haic-acme, haic-xfr – nikdy se nevypisují), založí catalog
-    zone. Původní named.conf.options zálohuje do /var/backups/haic/dns."""
+    """One-time (idempotent) setup of bind9 as an authoritative server on a
+    dns-primary server: disables recursion, generates TSIG keys (haic-ddns,
+    haic-acme, haic-xfr – never printed), creates the catalog zone. The
+    original named.conf.options is backed up to /var/backups/haic/dns."""
     return _text(await _helper(server, "haic-dns", "setup"))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def dns_zone_list(server: str) -> str:
-    """Zóny spravované haic na serveru (jméno a aktuální sériové číslo)."""
+    """Zones managed by haic on the server (name and current serial)."""
     return _text(await _helper(server, "haic-dns", "zone-list"))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def dns_zone_show(server: str, zone: str) -> str:
-    """Aktuální obsah zóny včetně dynamických změn (named-compilezone)."""
+    """Current zone content including dynamic updates (named-compilezone)."""
     return _text(await _helper(server, "haic-dns", "zone-show", zone))
 
 
@@ -236,18 +240,18 @@ async def dns_zone_show(server: str, zone: str) -> str:
 async def dns_zone_add(
     server: str, zone: str, primary_ns: str, contact: str, ns_addresses: list[str] | None = None
 ) -> str:
-    """Založí primární zónu: SOA + NS, kontrola named-checkzone/named-checkconf,
-    načtení a zápis do catalog zone (při chybě vrátí stav). contact = e-mail
-    do SOA. ns_addresses: IPv4/IPv6 primárního NS, jen pokud leží uvnitř
-    zakládané zóny (glue). Další záznamy přidej přes dns_record_add."""
+    """Create a primary zone: SOA + NS, named-checkzone/named-checkconf,
+    load and add to the catalog zone (rolled back on failure). contact =
+    SOA e-mail. ns_addresses: IPv4/IPv6 of the primary NS, only if it lies
+    inside the new zone (glue). Add further records with dns_record_add."""
     args = ["zone-add", zone, primary_ns, contact, *(ns_addresses or [])]
     return _text(await _helper(server, "haic-dns", *args))
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def dns_zone_delete(server: str, zone: str) -> str:
-    """Vyřadí zónu ze serveru a z catalog zone – přestane být obsluhována.
-    Data se nemažou, archivují se do /var/backups/haic/dns."""
+    """Remove a zone from the server and the catalog zone – it stops being
+    served. Data is not deleted but archived to /var/backups/haic/dns."""
     return _text(await _helper(server, "haic-dns", "zone-del", zone))
 
 
@@ -255,11 +259,12 @@ async def dns_zone_delete(server: str, zone: str) -> str:
 async def dns_record_add(
     server: str, zone: str, name: str, type: str, values: list[str], ttl: int = 3600
 ) -> str:
-    """Přidá záznam (nsupdate, sériové číslo zvedne bind). name: "@" nebo
-    relativní jméno (www, _dmarc, *.dev) nebo FQDN s tečkou uvnitř zóny.
-    values podle typu: A ["ip"], AAAA ["ip6"], CNAME/NS ["host"],
+    """Add a record (nsupdate; bind bumps the serial). name: "@", a relative
+    name (www, _dmarc, *.dev) or an FQDN with a trailing dot inside the zone.
+    values by type: A ["ip"], AAAA ["ip6"], CNAME/NS ["host"],
     MX ["10", "host"], TXT ["text"], SRV ["prio", "weight", "port", "host"],
-    CAA ["0", "issue", "letsencrypt.org"]. TTL 60–604800."""
+    CAA ["0", "issue", "letsencrypt.org"]. TTL 60–604800. An in-zone target
+    of MX/NS/SRV needs an address record first."""
     args = ["record-add", zone, name, type, str(ttl), *values]
     return _text(await _helper(server, "haic-dns", *args))
 
@@ -268,8 +273,8 @@ async def dns_record_add(
 async def dns_record_delete(
     server: str, zone: str, name: str, type: str, values: list[str] | None = None
 ) -> str:
-    """Smaže záznam. Bez values smaže všechny záznamy daného jména a typu,
-    s values jen ten konkrétní (formát values jako u dns_record_add)."""
+    """Delete records. Without values deletes all records of the name and
+    type, with values only that one (values format as in dns_record_add)."""
     args = ["record-del", zone, name, type, *(values or [])]
     return _text(await _helper(server, "haic-dns", *args))
 
@@ -283,8 +288,8 @@ async def _release() -> release.Release:
 
 @mcp.tool(annotations=READ_ONLY)
 async def helpers_status(role: str | None = None) -> dict:
-    """Verze pomocných skriptů haic-*: poslední podepsaná verze z větve
-    helpers-release a verze nainstalovaná na jednotlivých serverech."""
+    """Versions of the haic-* helpers: the latest signed version on the
+    helpers-release branch and the version installed on each server."""
     rel = await _release()
     servers = list_servers(role)
 
@@ -305,9 +310,10 @@ async def helpers_status(role: str | None = None) -> dict:
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 async def helpers_update(server: str) -> str:
-    """Nainstaluje na server poslední podepsanou verzi skriptů haic-* z větve
-    helpers-release. Server sám ověří podpis a odmítne starší verzi než
-    nainstalovanou. Opakované volání se stejnou verzí nic nezmění."""
+    """Install the latest signed haic-* helpers from the helpers-release
+    branch on a server. The server verifies the signature itself and refuses
+    a version older than the installed one. Repeating it with the same
+    version changes nothing."""
     rel = await _release()
     return _text(await _helper(server, "haic-update", "install", input=rel.payload(), timeout=120))
 

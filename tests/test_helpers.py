@@ -1,6 +1,6 @@
-"""Lokální testy validace vstupů pomocných skriptů server/sbin/haic-*.
+"""Local input validation tests of the helper scripts server/sbin/haic-*.
 
-Všechny testované vstupy musí skript odmítnout dřív, než se dotkne systému.
+Every tested input must be rejected before the script touches the system.
 """
 
 import subprocess
