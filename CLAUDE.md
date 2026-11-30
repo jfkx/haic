@@ -135,8 +135,12 @@ tests/                      pytest
 - **Nikdy nepushuj do `main`.** Každá změna jde do vlastní větve
   (`feature/…`, `fix/…`) a přes PR. PR schvaluje a merguje jen uživatel;
   Claude PR nikdy nemerguje.
-- `git push -u origin <větev>`; odkaz pro vytvoření PR vypíše git (nástroje
-  pro GitHub API v kontejneru nejsou).
+- `git push -u origin <větev>`, PR vytvoř přes REST API:
+  `gh api repos/jfkx/haic/pulls -X POST -f title=… -f head=<větev> -f base=main -F body=@soubor`.
+  `gh pr …` a jiné příkazy používající GraphQL nefungují – jen `gh api` (REST).
+- Token pro `gh` má jen *Pull requests: write*, *Contents/Actions: read* –
+  mergovat nejde (a nemá se). Výsledky CI:
+  `gh api repos/jfkx/haic/commits/<sha>/check-runs`.
 - Commity a PR v angličtině, krátký předmět, tělo vysvětluje proč.
 
 ## Aktualizace helperů (podepsané balíky)
