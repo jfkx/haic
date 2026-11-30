@@ -1,0 +1,536 @@
+#!/bin/bash
+# haic-dns – autoritativní DNS (bind9): nastavení, zóny a záznamy.
+#
+# Použití:
+#   haic-dns setup
+#   haic-dns zone-list
+#   haic-dns zone-show <zóna>
+#   haic-dns zone-add <zóna> <primární-ns> <kontakt-email> [<ip-ns>...]
+#   haic-dns zone-del <zóna>
+#   haic-dns record-add <zóna> <jméno> <typ> <ttl> <hodnota>...
+#   haic-dns record-del <zóna> <jméno> <typ> [<hodnota>...]
+#
+# jméno: @ (vrchol zóny) nebo relativní jméno (www, _dmarc, *.dev)
+# typy a hodnoty:
+#   A <ipv4> | AAAA <ipv6> | CNAME <host> | NS <host> | MX <priorita> <host>
+#   TXT <text> | SRV <priorita> <váha> <port> <host> | CAA <0|128> <tag> <hodnota>
+# <ip-ns>: adresy primárního NS, pokud leží uvnitř zakládané zóny (glue).
+#
+# Bezpečnost: všechny vstupy se validují dřív, než se sáhne na systém.
+# TSIG klíče se generují na serveru a nikdy se nevypisují. Záznamy se mění
+# přes nsupdate (klíč haic-ddns, jen z localhostu); zóny se nemažou, data
+# se archivují do /var/backups/haic/dns.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-dns: $*" >&2; exit 2; }
+fail() { echo "haic-dns: $*" >&2; exit 1; }
+
+KEYDIR=/etc/bind/keys
+CONFDIR=/etc/bind/haic
+ZONEDIR=/var/lib/bind/haic
+BACKUPDIR=/var/backups/haic/dns
+CATALOG=catalog.haic
+KEYS=(haic-ddns haic-acme haic-xfr)
+
+# Náhled bez zásahu do systému – jen pro neprivilegovaného uživatele (testy);
+# pod sudo je uid 0 a proměnná se ignoruje.
+dry_run=0
+if [ "$(id -u)" -ne 0 ] && [ "${HAIC_DNS_DRY_RUN:-}" = 1 ]; then
+    dry_run=1
+fi
+
+# ---------------------------------------------------------------- validace
+
+LABEL='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+ULABEL='[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?'
+TLD='([a-z]{2,63}|xn--[a-z0-9-]{1,59})'
+ZONE_RE="^($LABEL\\.)+$TLD\$"
+HOST_RE="^($ULABEL\\.)+$TLD\$"
+OWNER_RE="^(\\*|(\\*\\.)?$ULABEL(\\.$ULABEL)*)\$"
+IPV4_RE='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
+IPV6_RE='^[0-9a-f:.]{2,45}$'
+PRINTABLE_RE='^[ -~]+$'
+EMAIL_LOCAL_RE='^[a-z0-9_+-]+(\.[a-z0-9_+-]+)*$'
+
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+
+# Funkce norm_* ukládají výsledek do REPLY (die v $(...) by neukončil skript).
+norm_zone() {
+    local z
+    z=$(lower "${1%.}")
+    [[ ${#z} -le 253 && $z =~ $ZONE_RE ]] || die "invalid zone: $1"
+    REPLY=$z
+}
+
+norm_host() {
+    local h
+    h=$(lower "${1%.}")
+    [[ ${#h} -le 253 && $h =~ $HOST_RE ]] || die "invalid hostname: $1"
+    REPLY="$h."
+}
+
+norm_owner() { # <zóna> <jméno>
+    local zone=$1 name
+    name=$(lower "$2")
+    if [ "$name" = "@" ]; then
+        REPLY="$zone."
+        return
+    fi
+    if [[ $name == *. ]]; then
+        # absolutní jméno (s tečkou na konci) musí ležet v zóně
+        name=${name%.}
+        if [ "$name" = "$zone" ]; then
+            REPLY="$zone."
+            return
+        fi
+        [[ $name == *".$zone" ]] || die "name $2 is not inside zone $zone"
+        name=${name%".$zone"}
+    fi
+    [[ ${#name} -le 200 && $name =~ $OWNER_RE ]] || die "invalid record name: $2"
+    REPLY="$name.$zone."
+}
+
+is_uint() { [[ $1 =~ ^[0-9]{1,5}$ ]] && [ "$1" -le "$2" ]; }
+
+is_ipv6() { local a; a=$(lower "$1"); [[ $a == *:* && $a =~ $IPV6_RE ]]; }
+
+# Sestaví RDATA pro typ záznamu do RDATA.
+build_rdata() { # <typ> <hodnota>...
+    local type=$1
+    shift
+    case "$type" in
+        A)
+            [ $# -eq 1 ] || die "A: expected <ipv4>"
+            [[ $1 =~ $IPV4_RE ]] || die "invalid IPv4 address: $1"
+            RDATA=$1 ;;
+        AAAA)
+            [ $# -eq 1 ] || die "AAAA: expected <ipv6>"
+            is_ipv6 "$1" || die "invalid IPv6 address: $1"
+            RDATA=$(lower "$1") ;;
+        CNAME|NS)
+            [ $# -eq 1 ] || die "$type: expected <host>"
+            norm_host "$1"
+            RDATA=$REPLY ;;
+        MX)
+            [ $# -eq 2 ] || die "MX: expected <priority> <host>"
+            is_uint "$1" 65535 || die "invalid MX priority: $1"
+            norm_host "$2"
+            RDATA="$1 $REPLY" ;;
+        SRV)
+            [ $# -eq 4 ] || die "SRV: expected <priority> <weight> <port> <host>"
+            is_uint "$1" 65535 && is_uint "$2" 65535 && is_uint "$3" 65535 \
+                || die "invalid SRV priority/weight/port"
+            norm_host "$4"
+            RDATA="$1 $2 $3 $REPLY" ;;
+        TXT)
+            [ $# -eq 1 ] || die "TXT: expected one <text> argument"
+            local v=$1 out=""
+            [[ ${#v} -le 2048 && $v =~ $PRINTABLE_RE && $v != *'"'* && $v != *'\'* ]] \
+                || die "invalid TXT value (printable ASCII without \" and \\, max 2048)"
+            while [ -n "$v" ]; do
+                out+="\"${v:0:255}\" "
+                v=${v:255}
+            done
+            RDATA=${out% } ;;
+        CAA)
+            [ $# -eq 3 ] || die "CAA: expected <flags> <tag> <value>"
+            [[ $1 =~ ^(0|128)$ ]] || die "invalid CAA flags: $1"
+            [[ $2 =~ ^(issue|issuewild|iodef)$ ]] || die "invalid CAA tag: $2"
+            [[ ${#3} -le 255 && $3 =~ $PRINTABLE_RE && $3 != *'"'* && $3 != *'\'* ]] \
+                || die "invalid CAA value: $3"
+            RDATA="$1 $2 \"$3\"" ;;
+        *)
+            die "record type not allowed: $type" ;;
+    esac
+}
+
+# ---------------------------------------------------------------- pomocné
+
+require_tools() {
+    local c
+    for c in named-checkconf named-checkzone named-compilezone tsig-keygen rndc nsupdate dig flock; do
+        command -v "$c" >/dev/null || fail "$c not installed (bind9, bind9-utils, bind9-dnsutils)"
+    done
+}
+
+require_setup() {
+    [ -f "$CONFDIR/haic.conf" ] && [ -f "$KEYDIR/haic-ddns.key" ] \
+        || fail "DNS not set up yet – run: haic-dns setup"
+}
+
+lock() {
+    install -d -m 755 /run/lock
+    exec 9>/run/lock/haic-dns.lock
+    flock -w 60 9 || fail "another haic-dns operation is running"
+}
+
+backup() { # <soubor> – kopie s časovou značkou
+    [ -f "$1" ] || return 0
+    install -d -m 700 "$BACKUPDIR"
+    cp -p "$1" "$BACKUPDIR/$(basename "$1").$(date +%Y%m%d-%H%M%S)"
+}
+
+install_file() { # <obsah> <cíl> <vlastník> <práva>
+    local tmp
+    tmp=$(mktemp)
+    printf '%s' "$1" > "$tmp"
+    install -o "${3%:*}" -g "${3#*:}" -m "$4" "$tmp" "$2"
+    rm -f "$tmp"
+}
+
+regen_zones_conf() {
+    local f out=""
+    for f in "$CONFDIR"/zones.d/*.conf; do
+        [ -e "$f" ] || continue
+        out+="include \"$f\";"$'\n'
+    done
+    install_file "$out" "$CONFDIR/zones.conf" root:bind 644
+}
+
+zone_stanza() { # <zóna>
+    cat <<EOF
+// Spravuje haic-dns – neupravovat ručně.
+zone "$1" {
+    type primary;
+    file "$ZONEDIR/$1.zone";
+    serial-update-method date;
+    update-policy {
+        grant haic-ddns zonesub any;
+        grant haic-acme name _acme-challenge.$1. TXT;
+    };
+    allow-transfer { key haic-xfr; };
+};
+EOF
+}
+
+zone_file() { # <zóna> <ns> <rname> <glue-jméno> <ip>...
+    local zone=$1 ns=$2 rname=$3 glue=$4 ip
+    shift 4
+    printf '$TTL 3600\n'
+    printf '@\tIN\tSOA\t%s %s (\n' "$ns" "$rname"
+    printf '\t\t%s ; serial\n\t\t3600 ; refresh\n\t\t900 ; retry\n' "$(date +%Y%m%d)01"
+    printf '\t\t1209600 ; expire\n\t\t300 ) ; negative TTL\n'
+    printf '@\tIN\tNS\t%s\n' "$ns"
+    for ip in "$@"; do
+        if [[ $ip =~ $IPV4_RE ]]; then
+            printf '%s\tIN\tA\t%s\n' "$glue" "$ip"
+        else
+            printf '%s\tIN\tAAAA\t%s\n' "$glue" "$(lower "$ip")"
+        fi
+    done
+}
+
+catalog_label() { printf '%s' "$1." | sha1sum | cut -c1-40; }
+
+nsupdate_run() { # <skript>
+    if [ "$dry_run" = 1 ]; then
+        printf '%s' "$1"
+        return 0
+    fi
+    printf '%s' "$1" | nsupdate -k "$KEYDIR/haic-ddns.key" || fail "update refused (see message above)"
+}
+
+show_rrset() { # <fqdn> <typ>
+    [ "$dry_run" = 1 ] && return 0
+    echo "--- $1 $2:"
+    dig +norec +noall +answer @127.0.0.1 "$1" "$2" || true
+}
+
+# ---------------------------------------------------------------- akce
+
+cmd_setup() {
+    [ $# -eq 0 ] || die "usage: haic-dns setup"
+    [ "$dry_run" = 0 ] || die "setup has no dry run"
+    require_tools
+    lock
+
+    install -d -o root -g bind -m 750 "$KEYDIR"
+    install -d -o root -g bind -m 755 "$CONFDIR" "$CONFDIR/zones.d"
+    install -d -o bind -g bind -m 775 "$ZONEDIR"
+    install -d -m 700 "$BACKUPDIR"
+
+    local k tmp keys_conf=""
+    for k in "${KEYS[@]}"; do
+        if [ ! -f "$KEYDIR/$k.key" ]; then
+            tmp=$(mktemp)
+            tsig-keygen -a hmac-sha256 "$k" > "$tmp"
+            install -o root -g bind -m 640 "$tmp" "$KEYDIR/$k.key"
+            rm -f "$tmp"
+            echo "generated TSIG key $k"
+        fi
+        keys_conf+="include \"$KEYDIR/$k.key\";"$'\n'
+    done
+
+    if [ ! -f "$ZONEDIR/$CATALOG.zone" ]; then
+        install_file "\$TTL 0
+@ IN SOA invalid. invalid. ( 1 3600 600 2147483646 0 )
+@ IN NS invalid.
+version IN TXT \"2\"
+" "$ZONEDIR/$CATALOG.zone" bind:bind 644
+    fi
+
+    install_file "// Spravuje haic-dns – neupravovat ručně.
+$keys_conf
+zone \"$CATALOG\" {
+    type primary;
+    file \"$ZONEDIR/$CATALOG.zone\";
+    update-policy { grant haic-ddns zonesub any; };
+    allow-transfer { key haic-xfr; };
+    allow-query { localhost; key haic-xfr; };
+};
+
+include \"$CONFDIR/zones.conf\";
+" "$CONFDIR/haic.conf" root:bind 644
+    [ -f "$CONFDIR/zones.conf" ] || regen_zones_conf
+
+    local options="// Spravuje haic-dns (haic-dns setup) – ruční změny budou přepsány.
+options {
+    directory \"/var/cache/bind\";
+    listen-on { any; };
+    listen-on-v6 { any; };
+
+    // jen autoritativní server
+    recursion no;
+    dnssec-validation no;
+    allow-query { any; };
+    allow-transfer { none; };
+    allow-update { none; };
+
+    version none;
+    minimal-responses yes;
+};
+"
+    local opts=/etc/bind/named.conf.options local_conf=/etc/bind/named.conf.local
+    local include_line="include \"$CONFDIR/haic.conf\";"
+    local changed=0 opts_backup="" local_backup=""
+
+    if [ "$(cat "$opts" 2>/dev/null)" != "${options%$'\n'}" ]; then
+        opts_backup=$(mktemp)
+        cp -p "$opts" "$opts_backup"
+        backup "$opts"
+        install_file "$options" "$opts" root:bind 644
+        changed=1
+        echo "named.conf.options: authoritative-only options installed"
+    fi
+    if ! grep -qxF "$include_line" "$local_conf"; then
+        local_backup=$(mktemp)
+        cp -p "$local_conf" "$local_backup"
+        backup "$local_conf"
+        printf '\n%s\n' "$include_line" >> "$local_conf"
+        changed=1
+        echo "named.conf.local: include of $CONFDIR/haic.conf added"
+    fi
+
+    if ! named-checkconf -z >/dev/null; then
+        named-checkconf -z || true
+        [ -n "$opts_backup" ] && cp -p "$opts_backup" "$opts"
+        [ -n "$local_backup" ] && cp -p "$local_backup" "$local_conf"
+        fail "configuration check failed, original files restored"
+    fi
+    rm -f "$opts_backup" "$local_backup"
+
+    rndc reconfig
+    [ "$changed" = 0 ] || echo "bind reconfigured"
+    echo "--- status"
+    echo "recursion: $(named-checkconf -p | awk '/recursion/ { gsub(/;/, ""); print $2; exit }')"
+    echo "keys: ${KEYS[*]}"
+    echo "zones: $(find "$CONFDIR/zones.d" -name '*.conf' | wc -l)"
+}
+
+cmd_zone_list() {
+    [ $# -eq 0 ] || die "usage: haic-dns zone-list"
+    require_setup
+    local f z serial
+    for f in "$CONFDIR"/zones.d/*.conf; do
+        [ -e "$f" ] || continue
+        z=$(basename "$f" .conf)
+        serial=$(dig +short +norec @127.0.0.1 "$z" SOA | awk '{ print $3 }')
+        echo "$z ${serial:-not-loaded}"
+    done
+}
+
+cmd_zone_show() {
+    [ $# -eq 1 ] || die "usage: haic-dns zone-show <zone>"
+    norm_zone "$1"
+    local zone=$REPLY
+    require_setup
+    [ -f "$CONFDIR/zones.d/$zone.conf" ] || fail "zone not managed by haic: $zone"
+    named-compilezone -q -j -f text -F text -s relative -o - "$zone" "$ZONEDIR/$zone.zone"
+}
+
+cmd_zone_add() {
+    [ $# -ge 3 ] && [ $# -le 5 ] || die "usage: haic-dns zone-add <zone> <primary-ns> <contact-email> [<ns-ip>...]"
+    norm_zone "$1"
+    local zone=$REPLY
+    norm_host "$2"
+    local ns=$REPLY
+
+    local email local_part domain
+    email=$(lower "$3")
+    [[ $email == *@* ]] || die "invalid contact email: $3"
+    local_part=${email%@*}
+    domain=${email#*@}
+    [[ $local_part =~ $EMAIL_LOCAL_RE && $domain =~ $HOST_RE && $domain != *_* ]] \
+        || die "invalid contact email: $3"
+    local rname="${local_part//./\\.}.$domain."
+
+    shift 3
+    local ip
+    for ip in "$@"; do
+        [[ $ip =~ $IPV4_RE ]] || is_ipv6 "$ip" || die "invalid NS address: $ip"
+    done
+
+    # NS uvnitř zóny potřebuje adresu (glue), jinak ho nejde použít.
+    local glue=""
+    if [ "$ns" = "$zone." ] || [[ $ns == *".$zone." ]]; then
+        [ $# -ge 1 ] || die "primary NS $ns is inside $zone – give its address(es)"
+        glue=${ns%".$zone."}
+        [ "$ns" != "$zone." ] || glue="@"
+    elif [ $# -ge 1 ]; then
+        die "NS addresses are only for an NS inside the zone ($ns is not in $zone)"
+    fi
+
+    local zdata stanza
+    zdata=$(zone_file "$zone" "$ns" "$rname" "$glue" "$@")
+    stanza=$(zone_stanza "$zone")
+    if [ "$dry_run" = 1 ]; then
+        printf '%s\n--- %s\n%s\n' "$zdata" "$zone.conf" "$stanza"
+        return 0
+    fi
+
+    require_tools
+    require_setup
+    lock
+    [ ! -e "$CONFDIR/zones.d/$zone.conf" ] || fail "zone already exists: $zone"
+    [ ! -e "$ZONEDIR/$zone.zone" ] || fail "zone file already exists: $ZONEDIR/$zone.zone"
+
+    local tmp
+    tmp=$(mktemp)
+    printf '%s\n' "$zdata" > "$tmp"
+    if ! named-checkzone "$zone" "$tmp"; then
+        rm -f "$tmp"
+        fail "zone check failed"
+    fi
+    install -o bind -g bind -m 644 "$tmp" "$ZONEDIR/$zone.zone"
+    rm -f "$tmp"
+    install_file "$stanza"$'\n' "$CONFDIR/zones.d/$zone.conf" root:bind 644
+    regen_zones_conf
+
+    rollback() {
+        rm -f "$CONFDIR/zones.d/$zone.conf" "$ZONEDIR/$zone.zone"
+        regen_zones_conf
+        rndc reconfig >/dev/null 2>&1 || true
+    }
+    if ! named-checkconf -z >/dev/null; then
+        named-checkconf -z || true
+        rollback
+        fail "configuration check failed, zone removed again"
+    fi
+    rndc reconfig
+    if ! rndc zonestatus "$zone" >/dev/null 2>&1; then
+        rollback
+        fail "zone did not load, removed again"
+    fi
+
+    nsupdate_run "server 127.0.0.1
+zone $CATALOG.
+update add $(catalog_label "$zone").zones.$CATALOG. 0 IN PTR $zone.
+send
+"
+    echo "zone $zone added"
+    show_rrset "$zone." SOA
+    show_rrset "$zone." NS
+}
+
+cmd_zone_del() {
+    [ $# -eq 1 ] || die "usage: haic-dns zone-del <zone>"
+    norm_zone "$1"
+    local zone=$REPLY
+    [ "$dry_run" = 0 ] || die "zone-del has no dry run"
+    require_tools
+    require_setup
+    lock
+    [ -f "$CONFDIR/zones.d/$zone.conf" ] || fail "zone not managed by haic: $zone"
+
+    nsupdate_run "server 127.0.0.1
+zone $CATALOG.
+update delete $(catalog_label "$zone").zones.$CATALOG. PTR
+send
+"
+    rndc sync -clean "$zone" || true
+    rm -f "$CONFDIR/zones.d/$zone.conf"
+    regen_zones_conf
+    named-checkconf -z >/dev/null || fail "configuration check failed after removing $zone"
+    rndc reconfig
+
+    install -d -m 700 "$BACKUPDIR"
+    local stamp f
+    stamp=$(date +%Y%m%d-%H%M%S)
+    for f in "$ZONEDIR/$zone.zone" "$ZONEDIR/$zone.zone.jnl"; do
+        [ -e "$f" ] && mv "$f" "$BACKUPDIR/$(basename "$f").$stamp"
+    done
+    echo "zone $zone removed, data archived in $BACKUPDIR (*.$stamp)"
+}
+
+cmd_record() { # add|del <zóna> <jméno> <typ> ...
+    local op=$1
+    shift
+    if [ "$op" = add ]; then
+        [ $# -ge 5 ] || die "usage: haic-dns record-add <zone> <name> <type> <ttl> <value>..."
+    else
+        [ $# -ge 3 ] || die "usage: haic-dns record-del <zone> <name> <type> [<value>...]"
+    fi
+    norm_zone "$1"
+    local zone=$REPLY
+    norm_owner "$zone" "$2"
+    local owner=$REPLY
+    local type
+    type=$(printf '%s' "$3" | tr 'a-z' 'A-Z')
+    shift 3
+
+    local line
+    if [ "$op" = add ]; then
+        local ttl=$1
+        shift
+        [[ $ttl =~ ^[0-9]{2,6}$ ]] && [ "$ttl" -ge 60 ] && [ "$ttl" -le 604800 ] \
+            || die "invalid TTL (60..604800): $ttl"
+        build_rdata "$type" "$@"
+        line="update add $owner $ttl IN $type $RDATA"
+    else
+        if [ $# -gt 0 ]; then
+            build_rdata "$type" "$@"
+            line="update delete $owner IN $type $RDATA"
+        else
+            case "$type" in A|AAAA|CNAME|NS|MX|TXT|SRV|CAA) ;; *) die "record type not allowed: $type" ;; esac
+            line="update delete $owner IN $type"
+        fi
+    fi
+
+    if [ "$dry_run" = 0 ]; then
+        require_tools
+        require_setup
+        lock
+        [ -f "$CONFDIR/zones.d/$zone.conf" ] || fail "zone not managed by haic: $zone"
+    fi
+    nsupdate_run "server 127.0.0.1
+zone $zone.
+$line
+send
+"
+    show_rrset "$owner" "$type"
+}
+
+[ $# -ge 1 ] || die "usage: haic-dns setup|zone-list|zone-show|zone-add|zone-del|record-add|record-del ..."
+action=$1
+shift
+case "$action" in
+    setup)      cmd_setup "$@" ;;
+    zone-list)  cmd_zone_list "$@" ;;
+    zone-show)  cmd_zone_show "$@" ;;
+    zone-add)   cmd_zone_add "$@" ;;
+    zone-del)   cmd_zone_del "$@" ;;
+    record-add) cmd_record add "$@" ;;
+    record-del) cmd_record del "$@" ;;
+    *)          die "action not allowed: $action" ;;
+esac

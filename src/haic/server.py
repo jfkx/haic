@@ -19,8 +19,8 @@ BASE_INSTRUCTIONS = """\
 Správa webhostingových serverů (nginx, PHP-FPM, bind9, MariaDB, certbot) na Debianu 13.
 Servery a jejich role jsou v inventáři – začni nástrojem list_servers.
 Služby: nginx, named, mariadb, phpX.Y-fpm (např. php8.4-fpm).
-Zápisové nástroje: helpers_update, package_install, firewall_allow, firewall_remove;
-ostatní jsou jen pro čtení.
+Zápisové nástroje: helpers_update, package_install, firewall_*, dns_setup,
+dns_zone_add/delete, dns_record_add/delete; ostatní jsou jen pro čtení.
 """
 
 
@@ -209,6 +209,69 @@ async def package_install(server: str, packages: list[str]) -> str:
     if not packages:
         raise ToolError("no packages given")
     return _text(await _helper(server, "haic-pkg", "install", *packages, timeout=900))
+
+
+@mcp.tool(annotations=WRITE)
+async def dns_setup(server: str) -> str:
+    """Jednorázové (idempotentní) nastavení bind9 jako autoritativního serveru
+    na serveru s rolí dns-primary: vypne rekurzi, vygeneruje TSIG klíče
+    (haic-ddns, haic-acme, haic-xfr – nikdy se nevypisují), založí catalog
+    zone. Původní named.conf.options zálohuje do /var/backups/haic/dns."""
+    return _text(await _helper(server, "haic-dns", "setup"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def dns_zone_list(server: str) -> str:
+    """Zóny spravované haic na serveru (jméno a aktuální sériové číslo)."""
+    return _text(await _helper(server, "haic-dns", "zone-list"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def dns_zone_show(server: str, zone: str) -> str:
+    """Aktuální obsah zóny včetně dynamických změn (named-compilezone)."""
+    return _text(await _helper(server, "haic-dns", "zone-show", zone))
+
+
+@mcp.tool(annotations=WRITE)
+async def dns_zone_add(
+    server: str, zone: str, primary_ns: str, contact: str, ns_addresses: list[str] | None = None
+) -> str:
+    """Založí primární zónu: SOA + NS, kontrola named-checkzone/named-checkconf,
+    načtení a zápis do catalog zone (při chybě vrátí stav). contact = e-mail
+    do SOA. ns_addresses: IPv4/IPv6 primárního NS, jen pokud leží uvnitř
+    zakládané zóny (glue). Další záznamy přidej přes dns_record_add."""
+    args = ["zone-add", zone, primary_ns, contact, *(ns_addresses or [])]
+    return _text(await _helper(server, "haic-dns", *args))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def dns_zone_delete(server: str, zone: str) -> str:
+    """Vyřadí zónu ze serveru a z catalog zone – přestane být obsluhována.
+    Data se nemažou, archivují se do /var/backups/haic/dns."""
+    return _text(await _helper(server, "haic-dns", "zone-del", zone))
+
+
+@mcp.tool(annotations=WRITE)
+async def dns_record_add(
+    server: str, zone: str, name: str, type: str, values: list[str], ttl: int = 3600
+) -> str:
+    """Přidá záznam (nsupdate, sériové číslo zvedne bind). name: "@" nebo
+    relativní jméno (www, _dmarc, *.dev) nebo FQDN s tečkou uvnitř zóny.
+    values podle typu: A ["ip"], AAAA ["ip6"], CNAME/NS ["host"],
+    MX ["10", "host"], TXT ["text"], SRV ["prio", "weight", "port", "host"],
+    CAA ["0", "issue", "letsencrypt.org"]. TTL 60–604800."""
+    args = ["record-add", zone, name, type, str(ttl), *values]
+    return _text(await _helper(server, "haic-dns", *args))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def dns_record_delete(
+    server: str, zone: str, name: str, type: str, values: list[str] | None = None
+) -> str:
+    """Smaže záznam. Bez values smaže všechny záznamy daného jména a typu,
+    s values jen ten konkrétní (formát values jako u dns_record_add)."""
+    args = ["record-del", zone, name, type, *(values or [])]
+    return _text(await _helper(server, "haic-dns", *args))
 
 
 async def _release() -> release.Release:
