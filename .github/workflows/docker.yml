@@ -1,0 +1,44 @@
+# Ověří, že jde postavit obraz provozního kontejneru (bez publikování).
+name: docker
+
+on:
+  pull_request:
+    paths:
+      - "docker/**"
+      - "controller/**"
+      - "src/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".dockerignore"
+      - ".github/workflows/docker.yml"
+  push:
+    branches: [main]
+    paths:
+      - "docker/**"
+      - "controller/**"
+      - "src/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".dockerignore"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build controller image
+        run: docker build -f docker/Dockerfile -t haic-controller:ci .
+      - name: Smoke test
+        run: |
+          docker run --rm --entrypoint sh haic-controller:ci -c '
+            set -e
+            claude --version
+            test -x /opt/haic/.venv/bin/haic-mcp
+            /opt/haic/.venv/bin/python -c "import haic.server; print(\"haic ok\")"
+            test -f /opt/haic/controller/CLAUDE.md
+            test -f /opt/haic/controller/.mcp.json
+            id
+          '

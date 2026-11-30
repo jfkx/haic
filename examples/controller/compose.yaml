@@ -1,0 +1,38 @@
+# Ovládací instance haic – vzor nasazení.
+#
+# Zkopíruj tento adresář mimo repozitář (např. ~/haic-<instance>/), uprav
+# .env (vzor env.example) a připrav podadresáře:
+#   config/inventory.yaml, config/notes.md   konfigurace instance
+#   home/                                    přihlášení Claude Code, SSH klíč
+# Oba adresáře musí patřit uživateli s UID/GID z .env (výchozí: tvoje id -u/-g).
+#
+#   docker compose up -d --build            build z veřejného repozitáře + start
+#   docker compose logs haic                 vypíše veřejný SSH klíč instance
+#   docker compose exec haic claude          práce s instancí
+#
+# Aktualizace haic: docker compose build --pull --no-cache && docker compose up -d
+services:
+  haic:
+    build:
+      context: ${HAIC_GIT_REF:-https://github.com/jfkx/haic.git#main}
+      dockerfile: docker/Dockerfile
+      args:
+        HAIC_UID: ${HAIC_UID:?set HAIC_UID in .env}
+        HAIC_GID: ${HAIC_GID:?set HAIC_GID in .env}
+    image: haic-controller:${HAIC_INSTANCE:?set HAIC_INSTANCE in .env}
+    container_name: haic-${HAIC_INSTANCE}
+    hostname: haic-${HAIC_INSTANCE}
+    restart: unless-stopped
+    init: true
+    stdin_open: true
+    tty: true
+    environment:
+      HAIC_INSTANCE: ${HAIC_INSTANCE}
+      HAIC_CONFIG: /etc/haic
+    volumes:
+      - ./home:/home/haic
+      - ./config:/etc/haic
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
