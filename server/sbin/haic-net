@@ -1,0 +1,47 @@
+#!/bin/bash
+# haic-net – síťový stav serveru (jen čtení).
+#
+# Použití: haic-net listen     naslouchající TCP/UDP sockety a procesy
+#          haic-net firewall   ufw, nftables ruleset, případně legacy iptables
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-net: $*" >&2; exit 2; }
+
+[ $# -eq 1 ] || die "usage: haic-net listen|firewall"
+
+section() { printf '\n### %s\n' "$1"; }
+
+case "$1" in
+    listen)
+        # proto stav recv-q send-q lokální-adresa vzdálená-adresa proces
+        ss -H -tulpn | sort -k1,1 -k5,5
+        ;;
+    firewall)
+        if command -v ufw >/dev/null 2>&1; then
+            section "ufw status verbose"
+            ufw status verbose || true
+        fi
+        if command -v nft >/dev/null 2>&1; then
+            section "nftables.service"
+            echo "enabled=$(systemctl is-enabled nftables.service 2>/dev/null || true)"
+            echo "active=$(systemctl is-active nftables.service 2>/dev/null || true)"
+            section "nft list ruleset"
+            nft list ruleset
+        else
+            section "nft"
+            echo "nft not installed"
+        fi
+        # Pravidla v legacy iptables (mimo nftables) – jen pokud nějaká jsou.
+        if command -v iptables-legacy-save >/dev/null 2>&1; then
+            legacy=$(iptables-legacy-save 2>/dev/null | grep -E '^-A ' || true)
+            if [ -n "$legacy" ]; then
+                section "iptables-legacy rules"
+                printf '%s\n' "$legacy"
+            fi
+        fi
+        ;;
+    *)
+        die "action not allowed: $1"
+        ;;
+esac

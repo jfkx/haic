@@ -20,6 +20,9 @@ ALLOWED=(
     /etc/letsencrypt/renewal
     /var/lib/bind
     /var/cache/bind
+    /etc/nftables.conf
+    /etc/nftables.d
+    /etc/ufw
 )
 MAX_SIZE=$((1024 * 1024))
 
