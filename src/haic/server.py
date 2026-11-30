@@ -163,6 +163,21 @@ async def package_updates(server: str) -> str:
     return _text(await _helper(server, "haic-pkg", "updates", timeout=180))
 
 
+@mcp.tool(annotations=READ_ONLY)
+async def listening_ports(server: str) -> str:
+    """Naslouchající TCP/UDP sockety a procesy (ss -tulpn). Sloupce: protokol,
+    stav, recv-q, send-q, lokální adresa:port, vzdálená adresa, proces."""
+    return _text(await _helper(server, "haic-net", "listen"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def firewall_rules(server: str) -> str:
+    """Pravidla firewallu: ufw status verbose, stav nftables.service,
+    nft list ruleset (včetně pravidel Dockeru) a případná legacy iptables
+    pravidla. Uložená konfigurace: read_file /etc/nftables.conf, /etc/ufw/."""
+    return _text(await _helper(server, "haic-net", "firewall"))
+
+
 async def _release() -> release.Release:
     try:
         return await release.fetch()
