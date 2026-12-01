@@ -11,6 +11,9 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 die() { echo "haic-service: $*" >&2; exit 2; }
 fail() { echo "haic-service: $*" >&2; exit 1; }
 
+# Server-side audit trail: every write action goes to the journal (tag haic).
+audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
 [ $# -eq 2 ] || die "usage: haic-service status|check|reload|restart <service>"
 action=$1
 svc=$2
@@ -57,6 +60,7 @@ case "$action" in
         if ! check; then
             fail "config test failed, $action not performed"
         fi
+        audit "haic-service $action $svc"
         systemctl "$action" "$svc.service"
         echo "$svc: $(systemctl is-active "$svc.service" || true)"
         ;;

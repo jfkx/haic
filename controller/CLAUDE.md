@@ -23,8 +23,18 @@ for operations only – haic is developed elsewhere (public repository
   environment via a PR; you then deploy the signed bundle with
   `helpers_update`.
 - Instance inventory and notes are in `$HAIC_CONFIG` (`inventory.yaml`,
-  `notes.md`). You may add facts you discover to the notes (with a date);
-  change the inventory only when the user asks.
+  `notes.md`). Change the inventory only when the user asks.
+
+## Notes vs. history
+
+- **`notes.md` = the current state**, short and curated: what runs where,
+  decisions, caveats, things to remember. When something changes, rewrite
+  the affected line – do not append a changelog. Keep it well under ~150
+  lines; you may edit it without asking.
+- **History is automatic:** every write tool is recorded in the controller's
+  audit log (`audit_log` – time, tool, arguments, result). Each server also
+  keeps its own trail in the journal (`tail_log` source `haic`). Look there
+  for "what was done when" instead of keeping it in the notes.
 
 ## Working with servers
 
@@ -89,7 +99,10 @@ for operations only – haic is developed elsewhere (public repository
   user's public key) – key-only, SFTP-only, chrooted to the site, starting in
   `public/`. The user connects as the site user shown by `sftp_key_list`.
 - Logs: `tail_log` with `nginx:<site>.access.log`, `nginx:<site>.error.log`,
-  `site-php:<site>`.
+  `site-php:<site>`. Rotation: nginx logs by Debian's
+  `/etc/logrotate.d/nginx` (daily, 14 days); site logs in
+  `/srv/www/<site>/logs` by `/etc/logrotate.d/haic-site-<site>` (weekly, 12
+  weeks), created with the site – both readable with `read_file`.
 - `site_delete` stops serving a site (configs backed up, files and user
   kept) – only after explicit confirmation.
 

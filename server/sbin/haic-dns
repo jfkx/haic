@@ -36,6 +36,9 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 die() { echo "haic-dns: $*" >&2; exit 2; }
 fail() { echo "haic-dns: $*" >&2; exit 1; }
 
+# Server-side audit trail: every write action goes to the journal (tag haic).
+audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
 KEYDIR=/etc/bind/keys
 CONFDIR=/etc/bind/haic
 ZONEDIR=/var/lib/bind/haic
@@ -668,6 +671,7 @@ cmd_secondary_status() {
 [ $# -ge 1 ] || die "usage: haic-dns setup|zone-list|zone-show|zone-add|zone-del|record-add|record-del|secondary-list|secondary-add|secondary-del|secondary-status ..."
 action=$1
 shift
+case "$action" in setup|zone-add|zone-del|record-add|record-del|secondary-add|secondary-del) audit "haic-dns $action $*" ;; esac
 case "$action" in
     setup)      cmd_setup "$@" ;;
     zone-list)  cmd_zone_list "$@" ;;

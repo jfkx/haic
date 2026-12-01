@@ -14,7 +14,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from . import config, inventory, release, remote
+from . import audit, config, inventory, release, remote
 
 BASE_INSTRUCTIONS = """\
 Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on Debian 13.
@@ -188,7 +188,21 @@ WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint
 DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 
-@mcp.tool(annotations=WRITE)
+def _instance() -> str:
+    try:
+        return config.load().instance
+    except config.ConfigError:
+        return "unknown"
+
+
+def write_tool(annotations: ToolAnnotations):
+    """Register a tool that changes a server; every call goes to the audit log."""
+    def deco(fn):
+        return mcp.tool(annotations=annotations)(audit.audited(_instance)(fn))
+    return deco
+
+
+@write_tool(WRITE)
 async def firewall_allow(server: str, service: str, source: str | None = None) -> str:
     """Allow incoming traffic in ufw for a service: http (80/tcp),
     https (443/tcp), dns (53/tcp+udp). Optionally only from a source
@@ -198,7 +212,7 @@ async def firewall_allow(server: str, service: str, source: str | None = None) -
     return _text(await _helper(server, "haic-firewall", *args))
 
 
-@mcp.tool(annotations=DESTRUCTIVE)
+@write_tool(DESTRUCTIVE)
 async def firewall_remove(server: str, service: str, source: str | None = None) -> str:
     """Remove a ufw rule added by firewall_allow (same service and source).
     The service is then no longer reachable from outside."""
@@ -206,7 +220,7 @@ async def firewall_remove(server: str, service: str, source: str | None = None) 
     return _text(await _helper(server, "haic-firewall", *args))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def package_install(server: str, packages: list[str]) -> str:
     """Install packages from the allowlist (nginx, php8.4-*, bind9*,
     mariadb-*, certbot, python3-certbot-dns-rfc2136, …) via apt. Debian starts
@@ -217,7 +231,7 @@ async def package_install(server: str, packages: list[str]) -> str:
     return _text(await _helper(server, "haic-pkg", "install", *packages, timeout=900))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def dns_setup(server: str) -> str:
     """One-time (idempotent) setup of bind9 as an authoritative server on a
     dns-primary server: disables recursion, generates TSIG keys (haic-ddns,
@@ -238,7 +252,7 @@ async def dns_zone_show(server: str, zone: str) -> str:
     return _text(await _helper(server, "haic-dns", "zone-show", zone))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def dns_zone_add(
     server: str, zone: str, primary_ns: str, contact: str, ns_addresses: list[str] | None = None
 ) -> str:
@@ -250,14 +264,14 @@ async def dns_zone_add(
     return _text(await _helper(server, "haic-dns", *args))
 
 
-@mcp.tool(annotations=DESTRUCTIVE)
+@write_tool(DESTRUCTIVE)
 async def dns_zone_delete(server: str, zone: str) -> str:
     """Remove a zone from the server and the catalog zone – it stops being
     served. Data is not deleted but archived to /var/backups/haic/dns."""
     return _text(await _helper(server, "haic-dns", "zone-del", zone))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def dns_record_add(
     server: str, zone: str, name: str, type: str, values: list[str], ttl: int = 3600
 ) -> str:
@@ -271,7 +285,7 @@ async def dns_record_add(
     return _text(await _helper(server, "haic-dns", *args))
 
 
-@mcp.tool(annotations=DESTRUCTIVE)
+@write_tool(DESTRUCTIVE)
 async def dns_record_delete(
     server: str, zone: str, name: str, type: str, values: list[str] | None = None
 ) -> str:
@@ -281,7 +295,7 @@ async def dns_record_delete(
     return _text(await _helper(server, "haic-dns", *args))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def cert_setup(server: str, email: str) -> str:
     """One-time setup of certbot on an acme server (must also be the
     dns-primary): credentials for the haic-acme TSIG key (never printed),
@@ -297,7 +311,7 @@ async def cert_list(server: str) -> str:
     return _text(await _helper(server, "haic-cert", "list"))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def cert_issue(server: str, name: str, domains: list[str], staging: bool = True) -> str:
     """Issue (or keep, if not due) a Let's Encrypt certificate via DNS-01.
     domains: only a zone apex and/or its wildcard of zones managed by haic-dns
@@ -320,13 +334,13 @@ async def cert_renew_test(server: str, name: str | None = None) -> str:
     return _text(await _helper(server, "haic-cert", *args, timeout=600))
 
 
-@mcp.tool(annotations=DESTRUCTIVE)
+@write_tool(DESTRUCTIVE)
 async def cert_delete(server: str, name: str) -> str:
     """Delete a certificate (certbot delete). Refused while a site uses it."""
     return _text(await _helper(server, "haic-cert", "delete", name))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def web_setup(server: str) -> str:
     """One-time (idempotent) nginx setup on a web server: disables the Debian
     default site, drops requests for unknown hosts (HTTP 444, TLS handshake
@@ -346,7 +360,7 @@ async def site_show(server: str, site: str) -> str:
     return _text(await _helper(server, "haic-web", "site-show", site))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def site_add(
     server: str, site: str, php: str, aliases: list[str] | None = None, cert: str | None = None
 ) -> str:
@@ -363,21 +377,21 @@ async def site_add(
     return _text(await _helper(server, "haic-web", *args))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def site_tls(server: str, site: str, cert: str) -> str:
     """Enable HTTPS for a site with a certificate (must cover the site and all
     aliases; HTTP then redirects to HTTPS), or cert="off" to serve HTTP only."""
     return _text(await _helper(server, "haic-web", "site-tls", site, cert))
 
 
-@mcp.tool(annotations=DESTRUCTIVE)
+@write_tool(DESTRUCTIVE)
 async def site_delete(server: str, site: str) -> str:
     """Remove a site from nginx and PHP-FPM – it stops being served. Files in
     /srv/www/<site> and the site user are kept; configs are backed up."""
     return _text(await _helper(server, "haic-web", "site-del", site))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def sftp_setup(server: str) -> str:
     """One-time (idempotent) SFTP setup on a web server: group haic-sftp and
     an sshd drop-in (checked with sshd -t before reload) giving site users
@@ -392,7 +406,7 @@ async def sftp_key_list(server: str, site: str) -> str:
     return _text(await _helper(server, "haic-web", "sftp-key-list", site))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def sftp_key_add(server: str, site: str, public_key: str) -> str:
     """Allow SFTP access to a site with an SSH public key (one line, e.g.
     "ssh-ed25519 AAAA... user@host"; comment optional, letters/digits/@._+-).
@@ -403,7 +417,7 @@ async def sftp_key_add(server: str, site: str, public_key: str) -> str:
     return _text(await _helper(server, "haic-web", "sftp-key-add", site, *parts))
 
 
-@mcp.tool(annotations=DESTRUCTIVE)
+@write_tool(DESTRUCTIVE)
 async def sftp_key_delete(server: str, site: str, fingerprint: str) -> str:
     """Remove an SFTP key of a site by its fingerprint (SHA256:..., see
     sftp_key_list). Removing the last key disables SFTP for the site."""
@@ -417,7 +431,7 @@ async def dns_secondary_list(server: str) -> str:
     return _text(await _helper(server, "haic-dns", "secondary-list"))
 
 
-@mcp.tool(annotations=WRITE)
+@write_tool(WRITE)
 async def dns_secondary_add(server: str, address: str) -> str:
     """Register a secondary DNS server (IPv4/IPv6) on a dns-primary: it gets
     NOTIFY (also-notify, signed with haic-xfr) for the catalog zone and all
@@ -426,7 +440,7 @@ async def dns_secondary_add(server: str, address: str) -> str:
     return _text(await _helper(server, "haic-dns", "secondary-add", address))
 
 
-@mcp.tool(annotations=DESTRUCTIVE)
+@write_tool(DESTRUCTIVE)
 async def dns_secondary_delete(server: str, address: str) -> str:
     """Stop sending NOTIFY to a secondary. Its zone transfers keep working
     until its configuration or the zones' NS records are changed."""
@@ -468,7 +482,7 @@ async def helpers_status(role: str | None = None) -> dict:
     return {"available": rel.manifest, "servers": {s["name"]: r for s, r in zip(servers, results)}}
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@write_tool(ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 async def helpers_update(server: str) -> str:
     """Install the latest signed haic-* helpers from the helpers-release
@@ -477,6 +491,15 @@ async def helpers_update(server: str) -> str:
     version changes nothing."""
     rel = await _release()
     return _text(await _helper(server, "haic-update", "install", input=rel.payload(), timeout=120))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def audit_log(limit: int = 50, server: str | None = None, tool: str | None = None) -> list[dict]:
+    """What this controller changed, newest first: time, tool, arguments,
+    result (ok / error and an output excerpt), duration. Every write tool is
+    recorded automatically – use this as the history of past work instead of
+    keeping a changelog in the instance notes. Filter by server or tool name."""
+    return audit.read(limit=max(1, min(limit, 500)), server=server, tool=tool)
 
 
 def main() -> None:

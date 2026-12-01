@@ -1,5 +1,8 @@
 {
   "permissions": {
+    "allow": [
+      "Edit(//etc/haic/notes.md)"
+    ],
     "additionalDirectories": [
       "/etc/haic"
     ],
