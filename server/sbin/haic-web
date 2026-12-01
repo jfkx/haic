@@ -428,6 +428,15 @@ EOF
     fi
     [ -z "$old_global" ] || rm -f "$old_global"
     [ "$changed" = 0 ] || systemctl reload nginx
+
+    # Files managed per site that newer versions add (e.g. logrotate) are
+    # created for existing sites too.
+    local f site
+    for f in "$STATE_DIR"/*.env; do
+        [ -e "$f" ] || continue
+        site=$(basename "$f" .env)
+        apply_logrotate "$site" "$(state_get "$site" user)"
+    done
     echo "nginx: haic defaults active (unknown hosts dropped), sites: $(find "$STATE_DIR" -name '*.env' | wc -l)"
 }
 
