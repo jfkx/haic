@@ -16,6 +16,9 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 die() { echo "haic-firewall: $*" >&2; exit 2; }
 fail() { echo "haic-firewall: $*" >&2; exit 1; }
 
+# Server-side audit trail: every write action goes to the journal (tag haic).
+audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
 usage="usage: haic-firewall status | allow|remove <http|https|dns> [from <addr/prefix>]"
 [ $# -ge 1 ] || die "$usage"
 action=$1
@@ -50,6 +53,7 @@ esac
 
 command -v ufw >/dev/null || fail "ufw not installed"
 tag="haic:$service:$src"
+audit "haic-firewall $action $service from $src"
 
 # Number of the first rule with exactly the comment "# <tag>" (or nothing).
 rule_number() {

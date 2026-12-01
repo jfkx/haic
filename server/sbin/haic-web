@@ -34,6 +34,9 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 die() { echo "haic-web: $*" >&2; exit 2; }
 fail() { echo "haic-web: $*" >&2; exit 1; }
 
+# Server-side audit trail: every write action goes to the journal (tag haic).
+audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
 STATE_DIR=/var/lib/haic/web
 SITES_ROOT=/srv/www
 NGINX_AVAILABLE=/etc/nginx/sites-available
@@ -44,6 +47,7 @@ BACKUP_DIR=/var/backups/haic/web
 SFTP_GROUP=haic-sftp
 SFTP_KEYS=/etc/ssh/haic-sftp-keys
 SSHD_DROPIN=/etc/ssh/sshd_config.d/haic-sftp.conf
+LOGROTATE_DIR=/etc/logrotate.d
 
 # Dry run (prints the rendered configuration) – only for an unprivileged user
 # (tests); under sudo the uid is 0 and the variable is ignored.
@@ -216,6 +220,25 @@ Match all
 EOF
 }
 
+# PHP and other logs in /srv/www/<site>/logs. The directory belongs to the
+# site user, so logrotate must work as that user (su). nginx logs of the site
+# live in /var/log/nginx and are rotated by Debian's /etc/logrotate.d/nginx.
+render_logrotate() { # <site> <user>
+    cat <<EOF
+# Managed by haic-web – do not edit by hand.
+$SITES_ROOT/$1/logs/*.log {
+    su $2 $2
+    weekly
+    rotate 12
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+}
+
 # ------------------------------------------------------------- helpers
 
 require_tools() {
@@ -327,7 +350,25 @@ apply_site() { # <site>
     systemctl reload nginx
     sed -i '/^php_applied=/d' "$STATE_DIR/$site.env"
     echo "php_applied=$php" >> "$STATE_DIR/$site.env"
+    apply_logrotate "$site" "$user"
     return 0
+}
+
+apply_logrotate() { # <site> <user> – a broken logrotate config never blocks a site
+    local target="$LOGROTATE_DIR/haic-site-$1" tmp
+    tmp=$(mktemp)
+    render_logrotate "$1" "$2" > "$tmp"
+    if cmp -s "$tmp" "$target"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    install -o root -g root -m 644 "$tmp" "$target"
+    rm -f "$tmp"
+    if ! logrotate -d "$target" >/dev/null 2>&1; then
+        logrotate -d "$target" 2>&1 | tail -n 5 >&2 || true
+        rm -f "$target"
+        echo "warning: logrotate config for $1 failed its check and was not installed" >&2
+    fi
 }
 
 # ------------------------------------------------------------- actions
@@ -421,6 +462,8 @@ cmd_site_show() {
     ls -la "$SITES_ROOT/$site/public" | head -n 51
     local user
     user=$(state_get "$site" user)
+    echo "### $LOGROTATE_DIR/haic-site-$site"
+    cat "$LOGROTATE_DIR/haic-site-$site" 2>/dev/null || echo "(missing)"
     echo "### sftp"
     if [ -s "$SFTP_KEYS/$user" ] && id -nG "$user" | tr ' ' '\n' | grep -qx "$SFTP_GROUP"; then
         echo "enabled for user $user, keys: $(grep -c . "$SFTP_KEYS/$user")"
@@ -461,6 +504,8 @@ cmd_site_add() {
             echo "### pool"
             render_pool "$site" "$user" "$php"
         fi
+        echo "### logrotate"
+        render_logrotate "$site" "$user"
         return 0
     fi
 
@@ -549,6 +594,10 @@ cmd_site_del() {
     nginx -t -q || fail "nginx configuration check failed after removing $site"
     systemctl reload nginx
     sftp_disable "$(state_get "$site" user)"
+    if [ -e "$LOGROTATE_DIR/haic-site-$site" ]; then
+        backup_file "$LOGROTATE_DIR/haic-site-$site"
+        rm -f "$LOGROTATE_DIR/haic-site-$site"
+    fi
     rm -f "$STATE_DIR/$site.env"
     echo "site $site removed from nginx/PHP-FPM; files in $SITES_ROOT/$site and user $(site_user "$site") kept"
 }
@@ -694,6 +743,7 @@ cmd_sftp_key_del() {
 [ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-tls|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del ..."
 action=$1
 shift
+case "$action" in setup|site-add|site-tls|site-del|sftp-setup|sftp-key-add|sftp-key-del) audit "haic-web $action $*" ;; esac
 case "$action" in
     setup)     cmd_setup "$@" ;;
     site-list) cmd_site_list "$@" ;;

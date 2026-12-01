@@ -116,4 +116,5 @@ done
 install "${owner[@]}" -m 644 "$work/b/MANIFEST" "$LIB/.MANIFEST.new"
 mv -f "$LIB/.MANIFEST.new" "$LIB/MANIFEST"
 
+logger -t haic -- "haic-update installed $new_version (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true
 echo "installed version $new_version: ${names[*]}"

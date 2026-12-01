@@ -96,6 +96,15 @@ def test_site_add_tls_redirects():
     assert "server_name example.cz *.example.cz;" in out
 
 
+def test_site_add_renders_logrotate():
+    out = ok("haic-web", "site-add", "example.cz", "8.4")
+    user = out.splitlines()[0].removeprefix("### user ")
+    lr = out.split("### logrotate\n", 1)[1]
+    assert lr.splitlines()[1] == "/srv/www/example.cz/logs/*.log {"
+    assert f"su {user} {user}" in lr
+    assert "copytruncate" in lr
+
+
 def test_site_add_static_has_no_php():
     out = ok("haic-web", "site-add", "static.cz", "none")
     assert "fastcgi" not in out

@@ -24,6 +24,7 @@ ALLOWED=(
     /etc/nftables.d
     /etc/ufw
     /var/backups/haic/dns
+    /etc/logrotate.d
 )
 MAX_SIZE=$((1024 * 1024))
 

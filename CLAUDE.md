@@ -140,6 +140,7 @@ src/haic/inventory.py       loading and validating the inventory
 src/haic/remote.py          running helpers over ssh (+ key=value parsing)
 src/haic/release.py         signed helper bundle (helpers-release, cache in ~/.cache/haic)
 src/haic/server.py          MCP server – tools (entry point `haic-mcp`)
+src/haic/audit.py           audit log of write tools (JSON lines, rotated)
 server/sbin/haic-*          server helper scripts, run as root via sudo
 server/sbin/haic-update     installs a signed helper bundle (no root needed)
 server/bootstrap.sh         one-time server preparation (root)
@@ -208,6 +209,11 @@ PR changing server/sbin → user merges into main
   Invalid input = exit 2, operational error = exit 1. Machine-readable
   output as `key=value` (dot = nesting).
 - Helpers never reveal secrets (keys, passwords, TSIG secrets).
+- Auditing: the MCP server logs every write tool (`write_tool` decorator)
+  as JSON lines to `HAIC_AUDIT_LOG` (default
+  `~/.local/state/haic/audit.jsonl`, size-rotated); write actions of the
+  helpers also go to the server journal (`logger -t haic`). New write tools
+  must use `@write_tool(...)`, never plain `@mcp.tool`.
 - Helper changes reach a server only as a signed bundle (see above). The
   deployed version is in `server_info` → `helpers_version`.
 - Python 3.13, dependencies via `uv` (`uv sync`, `uv add`), locked in `uv.lock`.
