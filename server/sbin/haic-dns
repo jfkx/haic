@@ -228,7 +228,16 @@ nsupdate_run() { # <skript>
         printf '%s' "$1"
         return 0
     fi
-    printf '%s' "$1" | nsupdate -k "$KEYDIR/haic-ddns.key" || fail "update refused (see message above)"
+    local since
+    since=$(date '+%Y-%m-%d %H:%M:%S')
+    if ! printf '%s' "$1" | nsupdate -k "$KEYDIR/haic-ddns.key"; then
+        # Důvod odmítnutí (např. chybějící adresa cíle MX) je jen v logu bindu.
+        local reason
+        reason=$(journalctl -u named.service --since "$since" --no-pager -o cat 2>/dev/null \
+            | grep -E "update|refused|has no address|not allowed|failed" | tail -n 5 || true)
+        [ -z "$reason" ] || printf 'named log:\n%s\n' "$reason" >&2
+        fail "update refused"
+    fi
 }
 
 show_rrset() { # <fqdn> <typ>
