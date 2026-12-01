@@ -9,6 +9,10 @@
 #   haic-dns zone-del <zone>
 #   haic-dns record-add <zone> <name> <type> <ttl> <value>...
 #   haic-dns record-del <zone> <name> <type> [<value>...]
+#   haic-dns secondary-list
+#   haic-dns secondary-add <address>
+#   haic-dns secondary-del <address>
+#   haic-dns secondary-status
 #
 # name: @ (zone apex) or a relative name (www, _dmarc, *.dev)
 # types and values:
@@ -20,6 +24,12 @@
 # are generated on the server and never printed. Records are changed via
 # nsupdate (key haic-ddns, localhost only); zones are never deleted, their
 # data is archived to /var/backups/haic/dns.
+#
+# Secondaries follow the primary through the catalog zone catalog.haic
+# (RFC 9432): each secondary is configured once to transfer catalog.haic with
+# the haic-xfr key and then picks up added/removed zones by itself. haic only
+# keeps their addresses here to send NOTIFY (also-notify) and to compare
+# serials (secondary-status); it needs no access to the secondaries.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -32,6 +42,7 @@ ZONEDIR=/var/lib/bind/haic
 BACKUPDIR=/var/backups/haic/dns
 CATALOG=catalog.haic
 KEYS=(haic-ddns haic-acme haic-xfr)
+SECONDARIES=$CONFDIR/secondaries
 
 # Dry run without touching the system – only for an unprivileged user (tests);
 # under sudo the uid is 0 and the variable is ignored.
@@ -248,6 +259,65 @@ show_rrset() { # <fqdn> <type>
 
 # ---------------------------------------------------------------- actions
 
+secondary_list() {
+    [ -f "$SECONDARIES" ] && grep -v '^[[:space:]]*$' "$SECONDARIES" || true
+}
+
+render_options() { # [<extra address>...] – extra addresses only for the dry run
+    local notify="" a
+    for a in $(secondary_list) "$@"; do
+        notify+="$a key haic-xfr; "
+    done
+    cat <<EOF
+// Managed by haic-dns (haic-dns setup) – manual changes will be overwritten.
+options {
+    directory "/var/cache/bind";
+    listen-on { any; };
+    listen-on-v6 { any; };
+
+    // authoritative-only server
+    recursion no;
+    dnssec-validation no;
+    allow-query { any; };
+    allow-transfer { none; };
+    allow-update { none; };
+EOF
+    if [ -n "$notify" ]; then
+        printf '\n    // secondaries (haic-dns secondary-add)\n    also-notify { %s};\n' "$notify"
+    fi
+    cat <<'EOF'
+
+    version none;
+    minimal-responses yes;
+};
+EOF
+}
+
+# Installs rendered options; restores the previous file if the check fails.
+apply_options() {
+    local opts=/etc/bind/named.conf.options tmp old
+    tmp=$(mktemp)
+    render_options > "$tmp"
+    if cmp -s "$tmp" "$opts"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    old=$(mktemp)
+    cp -p "$opts" "$old"
+    backup "$opts"
+    install -o root -g bind -m 644 "$tmp" "$opts"
+    rm -f "$tmp"
+    if ! named-checkconf -z >/dev/null; then
+        named-checkconf -z || true
+        cp -p "$old" "$opts"
+        rm -f "$old"
+        fail "configuration check failed, original named.conf.options restored"
+    fi
+    rm -f "$old"
+    rndc reconfig
+    echo "named.conf.options updated"
+}
+
 cmd_setup() {
     [ $# -eq 0 ] || die "usage: haic-dns setup"
     [ "$dry_run" = 0 ] || die "setup has no dry run"
@@ -293,32 +363,17 @@ include \"$CONFDIR/zones.conf\";
 " "$CONFDIR/haic.conf" root:bind 644
     [ -f "$CONFDIR/zones.conf" ] || regen_zones_conf
 
-    local options="// Managed by haic-dns (haic-dns setup) – manual changes will be overwritten.
-options {
-    directory \"/var/cache/bind\";
-    listen-on { any; };
-    listen-on-v6 { any; };
-
-    // authoritative-only server
-    recursion no;
-    dnssec-validation no;
-    allow-query { any; };
-    allow-transfer { none; };
-    allow-update { none; };
-
-    version none;
-    minimal-responses yes;
-};
-"
     local opts=/etc/bind/named.conf.options local_conf=/etc/bind/named.conf.local
     local include_line="include \"$CONFDIR/haic.conf\";"
     local changed=0 opts_backup="" local_backup=""
 
-    if [ "$(cat "$opts" 2>/dev/null)" != "${options%$'\n'}" ]; then
+    local rendered
+    rendered=$(render_options)
+    if [ "$(cat "$opts" 2>/dev/null)" != "$rendered" ]; then
         opts_backup=$(mktemp)
         cp -p "$opts" "$opts_backup"
         backup "$opts"
-        install_file "$options" "$opts" root:bind 644
+        install_file "$rendered"$'\n' "$opts" root:bind 644
         changed=1
         echo "named.conf.options: authoritative-only options installed"
     fi
@@ -530,7 +585,87 @@ send
     show_rrset "$owner" "$type"
 }
 
-[ $# -ge 1 ] || die "usage: haic-dns setup|zone-list|zone-show|zone-add|zone-del|record-add|record-del ..."
+norm_address() { # IPv4 or IPv6 address of a secondary -> REPLY
+    local a
+    a=$(lower "$1")
+    [[ $a =~ $IPV4_RE ]] || is_ipv6 "$a" || die "invalid address: $1"
+    REPLY=$a
+}
+
+cmd_secondary_list() {
+    [ $# -eq 0 ] || die "usage: haic-dns secondary-list"
+    [ "$dry_run" = 0 ] || die "secondary-list has no dry run"
+    secondary_list
+}
+
+cmd_secondary_change() { # add|del <address>
+    local op=$1
+    shift
+    [ $# -eq 1 ] || die "usage: haic-dns secondary-$op <address>"
+    norm_address "$1"
+    local addr=$REPLY
+    if [ "$dry_run" = 1 ]; then
+        if [ "$op" = add ]; then render_options "$addr"; else render_options; fi
+        return 0
+    fi
+    require_tools
+    require_setup
+    lock
+    local list
+    list=$(secondary_list)
+    if [ "$op" = add ]; then
+        if grep -qxF "$addr" <<<"$list"; then
+            echo "secondary $addr already present"
+        else
+            backup "$SECONDARIES"
+            printf '%s\n' "$addr" >> "$SECONDARIES"
+            chmod 644 "$SECONDARIES"
+        fi
+    else
+        grep -qxF "$addr" <<<"$list" || fail "no such secondary: $addr"
+        backup "$SECONDARIES"
+        grep -vxF "$addr" <<<"$list" > "$SECONDARIES" || true
+    fi
+    apply_options
+    # Tell the secondaries about all zones right away.
+    local f z
+    for z in "$CATALOG" $(for f in "$CONFDIR"/zones.d/*.conf; do [ -e "$f" ] && basename "$f" .conf; done); do
+        rndc notify "$z" >/dev/null 2>&1 || true
+    done
+    echo "secondaries: $(secondary_list | tr '\n' ' ')"
+}
+
+cmd_secondary_status() {
+    [ $# -eq 0 ] || die "usage: haic-dns secondary-status"
+    [ "$dry_run" = 0 ] || die "secondary-status has no dry run"
+    require_tools
+    require_setup
+    local list
+    list=$(secondary_list)
+    [ -n "$list" ] || { echo "no secondaries configured"; return 0; }
+    local zones f z a here there state
+    zones="$CATALOG"
+    for f in "$CONFDIR"/zones.d/*.conf; do
+        [ -e "$f" ] && zones+=" $(basename "$f" .conf)"
+    done
+    printf '%-18s %-30s %-12s %-12s %s\n' secondary zone primary secondary state
+    for a in $list; do
+        for z in $zones; do
+            here=$(dig +short +norec +time=2 +tries=1 @127.0.0.1 "$z" SOA | awk '{ print $3 }')
+            there=$(dig +short +norec +time=3 +tries=1 @"$a" "$z" SOA 2>/dev/null | awk '{ print $3 }')
+            if [ -z "$there" ]; then
+                state=missing
+            elif [ "$there" = "$here" ]; then
+                state=ok
+            else
+                state=behind
+            fi
+            printf '%-18s %-30s %-12s %-12s %s\n' "$a" "$z" "${here:--}" "${there:--}" "$state"
+        done
+    done
+}
+
+[ $# -ge 1 ] || die "usage: haic-dns setup|zone-list|zone-show|zone-add|zone-del|record-add|record-del|secondary-list|secondary-add|secondary-del|secondary-status ..."
 action=$1
 shift
 case "$action" in
@@ -541,5 +676,9 @@ case "$action" in
     zone-del)   cmd_zone_del "$@" ;;
     record-add) cmd_record add "$@" ;;
     record-del) cmd_record del "$@" ;;
+    secondary-list)   cmd_secondary_list "$@" ;;
+    secondary-add)    cmd_secondary_change add "$@" ;;
+    secondary-del)    cmd_secondary_change del "$@" ;;
+    secondary-status) cmd_secondary_status "$@" ;;
     *)          die "action not allowed: $action" ;;
 esac

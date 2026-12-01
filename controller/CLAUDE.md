@@ -58,6 +58,11 @@ for operations only – haic is developed elsewhere (public repository
   bind refuses the update.
 - `dns_zone_delete` takes a zone out of service (data is archived) – only
   after explicit confirmation.
+- Secondaries follow the catalog zone `catalog.haic` by themselves (one-time
+  setup on the secondary, `/opt/haic/docs/dns-secondary.md`).
+  `dns_secondary_add` registers its address for NOTIFY,
+  `dns_secondary_status` compares serials. Add the secondary's NS record to a
+  zone only once it serves that zone (`ok` in the status).
 
 ## Certificates (role acme, same server as dns-primary)
 
