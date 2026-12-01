@@ -121,7 +121,8 @@ with roles from the inventory, never with a hard-coded hostname.
 1. **Phase 1 (done):** inventory, SSH access, read-only tools.
 2. **Phase 2 (in progress):** write operations with backup, check and
    rollback – firewall, packages, DNS (`haic-dns`), certificates
-   (`haic-cert`), websites (`haic-web`) done; secondary DNS, MariaDB to do.
+   (`haic-cert`), websites incl. SFTP (`haic-web`) done; secondary DNS,
+   MariaDB to do.
 3. Composite operations (hosting account: vhost + FPM pool + DB + DNS +
    certificate), audit log.
 

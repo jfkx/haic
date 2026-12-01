@@ -79,6 +79,9 @@ for operations only – haic is developed elsewhere (public repository
    certificate that covers all names (HTTP then redirects).
 3. Open ports 80/443 (`firewall_allow http` / `https`) only after a site is
    ready and with the user's confirmation.
+- Content: SFTP per site (`sftp_setup` once, then `sftp_key_add` with the
+  user's public key) – key-only, SFTP-only, chrooted to the site, starting in
+  `public/`. The user connects as the site user shown by `sftp_key_list`.
 - Logs: `tail_log` with `nginx:<site>.access.log`, `nginx:<site>.error.log`,
   `site-php:<site>`.
 - `site_delete` stops serving a site (configs backed up, files and user

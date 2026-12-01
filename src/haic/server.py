@@ -21,8 +21,8 @@ Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on De
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
-dns_record_add/delete, cert_setup/issue/delete, web_setup, site_add/tls/delete;
-all others are read-only.
+dns_record_add/delete, cert_setup/issue/delete, web_setup, site_add/tls/delete,
+sftp_setup, sftp_key_add/delete; all others are read-only.
 """
 
 
@@ -371,6 +371,39 @@ async def site_delete(server: str, site: str) -> str:
     """Remove a site from nginx and PHP-FPM – it stops being served. Files in
     /srv/www/<site> and the site user are kept; configs are backed up."""
     return _text(await _helper(server, "haic-web", "site-del", site))
+
+
+@mcp.tool(annotations=WRITE)
+async def sftp_setup(server: str) -> str:
+    """One-time (idempotent) SFTP setup on a web server: group haic-sftp and
+    an sshd drop-in (checked with sshd -t before reload) giving site users
+    key-only, SFTP-only access chrooted to /srv/www/<site>, starting in
+    public/. Other SSH users are not affected."""
+    return _text(await _helper(server, "haic-web", "sftp-setup"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def sftp_key_list(server: str, site: str) -> str:
+    """SFTP user name of a site and fingerprints of its authorized keys."""
+    return _text(await _helper(server, "haic-web", "sftp-key-list", site))
+
+
+@mcp.tool(annotations=WRITE)
+async def sftp_key_add(server: str, site: str, public_key: str) -> str:
+    """Allow SFTP access to a site with an SSH public key (one line, e.g.
+    "ssh-ed25519 AAAA... user@host"; comment optional, letters/digits/@._+-).
+    Enables SFTP for the site user; returns the user name to connect as."""
+    parts = public_key.strip().split()
+    if len(parts) not in (2, 3):
+        raise ToolError("public_key must be '<type> <base64> [comment]'")
+    return _text(await _helper(server, "haic-web", "sftp-key-add", site, *parts))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def sftp_key_delete(server: str, site: str, fingerprint: str) -> str:
+    """Remove an SFTP key of a site by its fingerprint (SHA256:..., see
+    sftp_key_list). Removing the last key disables SFTP for the site."""
+    return _text(await _helper(server, "haic-web", "sftp-key-del", site, fingerprint))
 
 
 async def _release() -> release.Release:
