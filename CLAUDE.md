@@ -207,8 +207,7 @@ PR changing server/sbin → user merges into main
 - Helper changes reach a server only as a signed bundle (see above). The
   deployed version is in `server_info` → `helpers_version`.
 - Python 3.13, dependencies via `uv` (`uv sync`, `uv add`), locked in `uv.lock`.
-- Code, comments and documentation in English. Talk to the user in their
-  language.
+- Code, comments and documentation in English.
 
 ## Testing
 

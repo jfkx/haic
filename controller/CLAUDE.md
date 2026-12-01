@@ -6,8 +6,6 @@ exclusively through the tools of the `haic` MCP server. This container is
 for operations only – haic is developed elsewhere (public repository
 `jfkx/haic`, changes via PRs).
 
-Answer the user in their language.
-
 ## Before you start
 
 1. Read the instance notes: `$HAIC_CONFIG/notes.md` (the MCP server also
