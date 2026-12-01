@@ -21,7 +21,7 @@ Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on De
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
-dns_record_add/delete, cert_setup/issue/delete, web_setup, site_add/tls/delete,
+dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup, site_add/tls/delete,
 sftp_setup, sftp_key_add/delete; all others are read-only.
 """
 
@@ -408,6 +408,36 @@ async def sftp_key_delete(server: str, site: str, fingerprint: str) -> str:
     """Remove an SFTP key of a site by its fingerprint (SHA256:..., see
     sftp_key_list). Removing the last key disables SFTP for the site."""
     return _text(await _helper(server, "haic-web", "sftp-key-del", site, fingerprint))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def dns_secondary_list(server: str) -> str:
+    """Addresses of the secondary DNS servers known to a dns-primary (they get
+    NOTIFY for every change)."""
+    return _text(await _helper(server, "haic-dns", "secondary-list"))
+
+
+@mcp.tool(annotations=WRITE)
+async def dns_secondary_add(server: str, address: str) -> str:
+    """Register a secondary DNS server (IPv4/IPv6) on a dns-primary: it gets
+    NOTIFY (also-notify, signed with haic-xfr) for the catalog zone and all
+    zones. The secondary itself must be configured once to follow the catalog
+    zone catalog.haic (see docs/dns-secondary.md) – haic needs no access to it."""
+    return _text(await _helper(server, "haic-dns", "secondary-add", address))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def dns_secondary_delete(server: str, address: str) -> str:
+    """Stop sending NOTIFY to a secondary. Its zone transfers keep working
+    until its configuration or the zones' NS records are changed."""
+    return _text(await _helper(server, "haic-dns", "secondary-del", address))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def dns_secondary_status(server: str) -> str:
+    """Compare the SOA serial of the catalog zone and every zone on the primary
+    with each registered secondary: ok / behind / missing."""
+    return _text(await _helper(server, "haic-dns", "secondary-status", timeout=120))
 
 
 async def _release() -> release.Release:

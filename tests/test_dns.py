@@ -138,6 +138,39 @@ def test_rejects(args):
     assert res.stderr
 
 
+def test_secondary_add_renders_also_notify():
+    res = run("secondary-add", "192.0.2.53")
+    assert res.returncode == 0, res.stderr
+    assert "also-notify { 192.0.2.53 key haic-xfr; };" in res.stdout
+    assert "recursion no;" in res.stdout
+    res = run("secondary-add", "2001:DB8::53")
+    assert "also-notify { 2001:db8::53 key haic-xfr; };" in res.stdout
+
+
+def test_options_without_secondaries_have_no_also_notify():
+    res = run("secondary-del", "192.0.2.53")
+    assert res.returncode == 0, res.stderr
+    assert "also-notify" not in res.stdout
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("secondary-add",),
+        ("secondary-add", "ns2.example.cz"),
+        ("secondary-add", "192.0.2.256"),
+        ("secondary-add", "192.0.2.1;"),
+        ("secondary-add", "192.0.2.1", "extra"),
+        ("secondary-del", "not-an-ip"),
+        ("secondary-list", "x"),
+        ("secondary-status", "x"),
+    ],
+)
+def test_secondary_rejects(args):
+    res = run(*args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
 def test_dry_run_ignored_for_setup_and_zone_del():
     assert run("setup").returncode == 2
     assert run("zone-del", "example.cz").returncode == 2

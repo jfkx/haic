@@ -121,8 +121,8 @@ with roles from the inventory, never with a hard-coded hostname.
 1. **Phase 1 (done):** inventory, SSH access, read-only tools.
 2. **Phase 2 (in progress):** write operations with backup, check and
    rollback – firewall, packages, DNS (`haic-dns`), certificates
-   (`haic-cert`), websites incl. SFTP (`haic-web`) done; secondary DNS,
-   MariaDB to do.
+   (`haic-cert`), websites incl. SFTP (`haic-web`), secondary DNS via
+   catalog zones done; MariaDB to do.
 3. Composite operations (hosting account: vhost + FPM pool + DB + DNS +
    certificate), audit log.
 
@@ -147,6 +147,7 @@ server/allowed_signers      public key for verifying bundle signatures
 scripts/build-bundle.sh     builds the helper bundle (used by CI)
 scripts/bootstrap-*.sh      bootstrap of an existing server over SSH
 scripts/cloud-init.sh       user-data for bootstrapping a new server
+docs/                       operator guides (e.g. setting up a secondary DNS)
 .github/workflows/          tests, image build, signing of the helper bundle
 tests/                      pytest
 .mcp.json                   MCP server registration for Claude Code
