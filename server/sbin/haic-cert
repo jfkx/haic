@@ -5,13 +5,20 @@
 #   haic-cert setup <email>
 #   haic-cert list
 #   haic-cert issue <cert-name> <staging|production> <domain>...
-#   haic-cert renew-test
+#   haic-cert renew-test [<cert-name>]
 #   haic-cert delete <cert-name>
 #
 # domain: a zone apex or its wildcard (example.cz, *.example.cz) of a zone
 # managed by haic-dns on this server – the haic-acme TSIG key may only write
 # TXT _acme-challenge.<zone>, so other names cannot be validated. Hosts such
 # as www.example.cz are covered by the wildcard.
+#
+# One certificate per set of names: issue refuses names that another
+# certificate already covers. Two certificates for the same names write the
+# same _acme-challenge TXT record shortly after each other, and Let's
+# Encrypt's resolvers still have the previous values cached (seen in
+# practice: renewal dry run of a staging + production pair). Test on staging,
+# delete the staging certificate, then issue for production.
 #
 # The TSIG secret is copied from /etc/bind/keys/haic-acme.key into the certbot
 # credentials file (root, 0600) and never printed. Renewal runs from certbot's
@@ -149,6 +156,18 @@ cmd_issue() {
         [ -f "$ZONES_DIR/$zone.conf" ] \
             || fail "zone $zone is not managed by haic-dns on this server (only <zone> and *.<zone> can be validated)"
     done
+    # Names already covered by another certificate (lineage) are refused.
+    local conf other n
+    for conf in /etc/letsencrypt/renewal/*.conf; do
+        [ -e "$conf" ] || continue
+        other=$(basename "$conf" .conf)
+        [ "$other" != "$name" ] || continue
+        for d in "${domains[@]}"; do
+            n=$(openssl x509 -in "/etc/letsencrypt/live/$other/cert.pem" -noout -ext subjectAltName 2>/dev/null \
+                | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | grep -cxF "$d" || true)
+            [ "$n" = 0 ] || fail "$d is already covered by certificate $other – delete it first (cert delete) or reuse that name"
+        done
+    done
     local email
     email=$(sed -n 's/^email=//p' "$SETTINGS")
     certbot "${args[@]}" -m "$email" 2>&1
@@ -157,10 +176,18 @@ cmd_issue() {
 }
 
 cmd_renew_test() {
-    [ $# -eq 0 ] || die "usage: haic-cert renew-test"
+    [ $# -le 1 ] || die "usage: haic-cert renew-test [<cert-name>]"
+    local args=(renew --dry-run --no-random-sleep-on-renew)
+    if [ $# -eq 1 ]; then
+        local name
+        name=$(lower "$1")
+        valid_cert_name "$name" || die "invalid certificate name: $name"
+        args+=(--cert-name "$name")
+    fi
+    [ "$dry_run" = 0 ] || die "renew-test has no dry run"
     need_certbot
     require_setup
-    certbot renew --dry-run --no-random-sleep-on-renew 2>&1
+    certbot "${args[@]}" 2>&1
 }
 
 cmd_delete() {

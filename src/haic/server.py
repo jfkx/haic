@@ -303,17 +303,21 @@ async def cert_issue(server: str, name: str, domains: list[str], staging: bool =
     domains: only a zone apex and/or its wildcard of zones managed by haic-dns
     on this server, e.g. ["example.cz", "*.example.cz"] – hosts like www are
     covered by the wildcard. staging=True uses the Let's Encrypt staging CA
-    (untrusted, no rate limits) – use it to test, then issue with
-    staging=False under another name. Renewal is automatic on the server."""
+    (untrusted, no rate limits). One certificate per set of names: names
+    covered by another certificate are refused – test on staging, delete the
+    staging certificate (cert_delete), then issue with staging=False.
+    Renewal is automatic on the server."""
     env = "staging" if staging else "production"
     return _text(await _helper(server, "haic-cert", "issue", name, env, *domains, timeout=300))
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def cert_renew_test(server: str) -> str:
+async def cert_renew_test(server: str, name: str | None = None) -> str:
     """Dry run of certificate renewal (certbot renew --dry-run against the
-    staging CA) – checks that automatic renewal will work."""
-    return _text(await _helper(server, "haic-cert", "renew-test", timeout=600))
+    staging CA) for one certificate or all – checks that automatic renewal
+    will work."""
+    args = ["renew-test"] + ([name] if name else [])
+    return _text(await _helper(server, "haic-cert", *args, timeout=600))
 
 
 @mcp.tool(annotations=DESTRUCTIVE)

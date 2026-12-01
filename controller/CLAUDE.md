@@ -65,8 +65,9 @@ for operations only – haic is developed elsewhere (public repository
    haic-acme key, contact email, nginx reload hook, renewal timer.
 2. `cert_issue` – only `<zone>` and `*.<zone>` of zones managed by haic-dns on
    that server (other names cannot be validated); hosts like www are covered
-   by the wildcard. Test with `staging=True` first, then issue for production
-   under a different certificate name.
+   by the wildcard. Test with `staging=True` first, delete the staging
+   certificate (`cert_delete`), then issue for production – one certificate
+   per set of names (two would race on the same `_acme-challenge` record).
 3. Renewal runs on the server (certbot timer); `cert_renew_test` checks it.
 - The zone must be delegated and port 53 open, otherwise Let's Encrypt
   cannot see the challenge.

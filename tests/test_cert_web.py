@@ -61,6 +61,8 @@ def test_cert_issue_production_has_no_test_cert():
         ("delete",),
         ("list", "x"),
         ("renew-test", "--force"),
+        ("renew-test", "a", "b"),
+        ("renew-test", "../x"),
         ("revoke", "x"),
         (),
     ],
