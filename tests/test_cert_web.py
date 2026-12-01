@@ -155,3 +155,49 @@ def test_web_rejects(args):
 def test_logs_rejects_site_source(src):
     res = run("haic-logs", src)
     assert res.returncode == 2, res.stderr
+
+
+# ---------------------------------------------------------------- haic-web SFTP
+
+ED25519 = "AAAAC3NzaC1lZDI1NTE5AAAAINfPB4QKQetI4UueioDKJFVTIHOHyActoZkNc/DKHuK6"
+
+
+def test_sftp_setup_dropin():
+    out = ok("haic-web", "sftp-setup")
+    assert "Match Group haic-sftp" in out
+    assert "ChrootDirectory %h" in out
+    assert "ForceCommand internal-sftp -d /public -u 0027" in out
+    assert "AuthorizedKeysFile /etc/ssh/haic-sftp-keys/%u" in out
+    assert "PasswordAuthentication no" in out
+    assert out.rstrip().endswith("Match all")
+
+
+def test_sftp_key_add_dry_run():
+    out = ok("haic-web", "sftp-key-add", "example.cz", "ssh-ed25519", ED25519, "dev@laptop")
+    lines = out.splitlines()
+    assert lines[0] == f"ssh-ed25519 {ED25519} dev@laptop"
+    assert "SHA256:" in lines[1] and "(ED25519)" in lines[1]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("sftp-key-add", "example.cz", "ssh-dss", ED25519),
+        ("sftp-key-add", "example.cz", "ssh-ed25519", "notbase64!"),
+        ("sftp-key-add", "example.cz", "ssh-ed25519", "AAAA"),
+        ("sftp-key-add", "example.cz", "ssh-ed25519", ED25519, 'x" command="id'),
+        ("sftp-key-add", "example.cz", "ssh-ed25519", ED25519, "a b"),
+        ("sftp-key-add", "example.cz", "ssh-rsa", ED25519),   # type does not match the key
+        ("sftp-key-add", "example.cz", "ssh-ed25519"),
+        ("sftp-key-add", "../x", "ssh-ed25519", ED25519),
+        ("sftp-key-add", "example.cz", "command=\"id\" ssh-ed25519", ED25519),
+        ("sftp-key-del", "example.cz", "MD5:aa:bb"),
+        ("sftp-key-del", "example.cz"),
+        ("sftp-key-list",),
+        ("sftp-setup", "x"),
+    ],
+)
+def test_sftp_rejects(args):
+    res = run("haic-web", *args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+    assert res.stderr

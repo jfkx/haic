@@ -8,6 +8,10 @@
 #   haic-web site-add <site> <php-version|none> [--cert <cert-name>] [<alias>...]
 #   haic-web site-tls <site> <cert-name|off>
 #   haic-web site-del <site>
+#   haic-web sftp-setup
+#   haic-web sftp-key-list <site>
+#   haic-web sftp-key-add <site> <key-type> <base64> [<comment>]
+#   haic-web sftp-key-del <site> <SHA256:fingerprint>
 #
 # site: the primary domain (example.cz); aliases are further hostnames
 # (www.example.cz, *.example.cz). php-version: an installed PHP-FPM version
@@ -18,6 +22,12 @@
 # configuration is rendered from a state file (/var/lib/haic/web/<site>.env);
 # every change is checked with nginx -t / php-fpm -t and rolled back on
 # failure. site-del removes the configuration only – files and the user stay.
+#
+# SFTP: site users may log in with SSH keys only, SFTP only, chrooted to
+# /srv/www/<site> (root-owned) and starting in public/. Keys live in a
+# root-owned file per user (/etc/ssh/haic-sftp-keys/<user>), so they cannot
+# be changed over SFTP. The sshd drop-in is checked with sshd -t before a
+# reload; access of other users is not affected.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -31,6 +41,9 @@ NGINX_ENABLED=/etc/nginx/sites-enabled
 NGINX_GLOBAL=/etc/nginx/conf.d/haic.conf
 LE_LIVE=/etc/letsencrypt/live
 BACKUP_DIR=/var/backups/haic/web
+SFTP_GROUP=haic-sftp
+SFTP_KEYS=/etc/ssh/haic-sftp-keys
+SSHD_DROPIN=/etc/ssh/sshd_config.d/haic-sftp.conf
 
 # Dry run (prints the rendered configuration) – only for an unprivileged user
 # (tests); under sudo the uid is 0 and the variable is ignored.
@@ -44,6 +57,10 @@ TLD='([a-z]{2,63}|xn--[a-z0-9-]{1,59})'
 DOMAIN_RE="^($LABEL\\.)+$TLD\$"
 CERT_NAME_RE='^[a-z0-9][a-z0-9.-]{0,62}$'
 PHP_RE='^[0-9]\.[0-9]$'
+KEY_TYPE_RE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)$'
+KEY_B64_RE='^[A-Za-z0-9+/]{60,2000}={0,2}$'
+KEY_COMMENT_RE='^[A-Za-z0-9@._+-]{1,64}$'
+FINGERPRINT_RE='^SHA256:[A-Za-z0-9+/]{43}$'
 
 lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
 
@@ -179,6 +196,26 @@ EOF
     echo "}"
 }
 
+render_sshd_dropin() {
+    cat <<EOF
+# Managed by haic-web – do not edit by hand.
+# SFTP-only access for haic-web site users, chrooted to /srv/www/<site>.
+Match Group $SFTP_GROUP
+    ChrootDirectory %h
+    ForceCommand internal-sftp -d /public -u 0027
+    AuthorizedKeysFile $SFTP_KEYS/%u
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    AllowStreamLocalForwarding no
+    PermitTunnel no
+    X11Forwarding no
+    PermitTTY no
+Match all
+EOF
+}
+
 # ------------------------------------------------------------- helpers
 
 require_tools() {
@@ -191,6 +228,17 @@ require_php() { # <version>
     [ "$1" = none ] && return 0
     command -v "php-fpm$1" >/dev/null && [ -d "/etc/php/$1/fpm/pool.d" ] \
         || fail "PHP-FPM $1 is not installed (package php$1-fpm)"
+}
+
+# Site directory layout; the site root is root-owned so that it can be an
+# SFTP chroot. Also migrates sites created before SFTP support.
+site_dirs() { # <site> <user>
+    install -d -o root -g root -m 755 "$SITES_ROOT/$1"
+    chown root:root "$SITES_ROOT/$1"
+    chmod 755 "$SITES_ROOT/$1"
+    chmod g-s "$SITES_ROOT/$1"
+    install -d -o "$2" -g www-data -m 2750 "$SITES_ROOT/$1/public"
+    install -d -o "$2" -g "$2" -m 700 "$SITES_ROOT/$1/tmp" "$SITES_ROOT/$1/logs"
 }
 
 state_get() { # <site> <key>
@@ -369,6 +417,16 @@ cmd_site_show() {
     fi
     echo "### $SITES_ROOT/$site"
     ls -la "$SITES_ROOT/$site"
+    echo "### $SITES_ROOT/$site/public (first 50 entries)"
+    ls -la "$SITES_ROOT/$site/public" | head -n 51
+    local user
+    user=$(state_get "$site" user)
+    echo "### sftp"
+    if [ -s "$SFTP_KEYS/$user" ] && id -nG "$user" | tr ' ' '\n' | grep -qx "$SFTP_GROUP"; then
+        echo "enabled for user $user, keys: $(grep -c . "$SFTP_KEYS/$user")"
+    else
+        echo "disabled"
+    fi
 }
 
 cmd_site_add() {
@@ -426,8 +484,7 @@ cmd_site_add() {
         useradd --system --no-create-home --home-dir "$SITES_ROOT/$site" \
             --shell /usr/sbin/nologin --comment "haic site $site" "$user"
     fi
-    install -d -o "$user" -g www-data -m 2750 "$SITES_ROOT/$site" "$SITES_ROOT/$site/public"
-    install -d -o "$user" -g "$user" -m 700 "$SITES_ROOT/$site/tmp" "$SITES_ROOT/$site/logs"
+    site_dirs "$site" "$user"
     if [ -z "$(ls -A "$SITES_ROOT/$site/public")" ]; then
         printf '<!doctype html><title>%s</title><p>%s is ready.</p>\n' "$site" "$site" \
             > "$SITES_ROOT/$site/public/index.html"
@@ -491,11 +548,150 @@ cmd_site_del() {
     fi
     nginx -t -q || fail "nginx configuration check failed after removing $site"
     systemctl reload nginx
+    sftp_disable "$(state_get "$site" user)"
     rm -f "$STATE_DIR/$site.env"
     echo "site $site removed from nginx/PHP-FPM; files in $SITES_ROOT/$site and user $(site_user "$site") kept"
 }
 
-[ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-tls|site-del ..."
+sftp_disable() { # <user>
+    local user=$1
+    if [ -e "$SFTP_KEYS/$user" ]; then
+        backup_file "$SFTP_KEYS/$user"
+        rm -f "$SFTP_KEYS/$user"
+    fi
+    if getent group "$SFTP_GROUP" >/dev/null && id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx "$SFTP_GROUP"; then
+        gpasswd -d "$user" "$SFTP_GROUP" >/dev/null
+    fi
+}
+
+require_sftp_setup() {
+    [ -f "$SSHD_DROPIN" ] && getent group "$SFTP_GROUP" >/dev/null \
+        || fail "SFTP not set up yet – run: haic-web sftp-setup"
+}
+
+require_site() { # <site>
+    [ -f "$STATE_DIR/$1.env" ] || fail "no such site: $1"
+}
+
+cmd_sftp_setup() {
+    [ $# -eq 0 ] || die "usage: haic-web sftp-setup"
+    if [ "$dry_run" = 1 ]; then
+        render_sshd_dropin
+        return 0
+    fi
+    command -v sshd >/dev/null || fail "sshd not found"
+    lock
+    getent group "$SFTP_GROUP" >/dev/null || groupadd --system "$SFTP_GROUP"
+    install -d -o root -g root -m 755 "$SFTP_KEYS"
+
+    local tmp old=""
+    tmp=$(mktemp)
+    render_sshd_dropin > "$tmp"
+    if cmp -s "$tmp" "$SSHD_DROPIN"; then
+        rm -f "$tmp"
+        echo "sftp: already set up (group $SFTP_GROUP, $SSHD_DROPIN)"
+        return 0
+    fi
+    if [ -e "$SSHD_DROPIN" ]; then
+        old=$(mktemp)
+        cp -p "$SSHD_DROPIN" "$old"
+        backup_file "$SSHD_DROPIN"
+    fi
+    install -o root -g root -m 644 "$tmp" "$SSHD_DROPIN"
+    rm -f "$tmp"
+    if ! sshd -t; then
+        if [ -n "$old" ]; then cp -p "$old" "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
+        rm -f "$old"
+        fail "sshd configuration check failed, previous state restored"
+    fi
+    rm -f "$old"
+    systemctl reload ssh
+    echo "sftp: set up (group $SFTP_GROUP, chroot /srv/www/<site>, key-only, SFTP-only)"
+}
+
+cmd_sftp_key_list() {
+    [ $# -eq 1 ] || die "usage: haic-web sftp-key-list <site>"
+    norm_site "$1"
+    local site=$REPLY user
+    [ "$dry_run" = 0 ] || die "sftp-key-list has no dry run"
+    require_site "$site"
+    user=$(state_get "$site" user)
+    echo "sftp user: $user"
+    if [ -s "$SFTP_KEYS/$user" ]; then
+        ssh-keygen -l -f "$SFTP_KEYS/$user"
+    else
+        echo "no keys"
+    fi
+}
+
+cmd_sftp_key_add() {
+    [ $# -ge 3 ] && [ $# -le 4 ] || die "usage: haic-web sftp-key-add <site> <key-type> <base64> [<comment>]"
+    norm_site "$1"
+    local site=$REPLY type=$2 b64=$3 comment=${4:-}
+    [[ $type =~ $KEY_TYPE_RE ]] || die "key type not allowed: $type"
+    [[ $b64 =~ $KEY_B64_RE ]] || die "invalid key data"
+    [ -z "$comment" ] || [[ $comment =~ $KEY_COMMENT_RE ]] || die "invalid key comment (letters, digits, @._+- only)"
+    local line="$type $b64${comment:+ $comment}"
+    # The key must parse and its type must match the declared one.
+    local fp
+    fp=$(printf '%s\n' "$line" | ssh-keygen -l -f - 2>/dev/null) || die "not a valid public key"
+    if [ "$dry_run" = 1 ]; then
+        echo "$line"
+        echo "$fp"
+        return 0
+    fi
+    lock
+    require_sftp_setup
+    require_site "$site"
+    local user
+    user=$(state_get "$site" user)
+    site_dirs "$site" "$user"
+    if [ -f "$SFTP_KEYS/$user" ] && awk '{ print $2 }' "$SFTP_KEYS/$user" | grep -qxF "$b64"; then
+        echo "key already present: $fp"
+    else
+        backup_file "$SFTP_KEYS/$user"
+        printf '%s\n' "$line" >> "$SFTP_KEYS/$user"
+        chown root:root "$SFTP_KEYS/$user"
+        chmod 644 "$SFTP_KEYS/$user"
+        echo "key added: $fp"
+    fi
+    usermod -a -G "$SFTP_GROUP" "$user"
+    echo "sftp: user $user, chroot $SITES_ROOT/$site, start directory /public"
+}
+
+cmd_sftp_key_del() {
+    [ $# -eq 2 ] || die "usage: haic-web sftp-key-del <site> <SHA256:fingerprint>"
+    norm_site "$1"
+    local site=$REPLY want=$2
+    [[ $want =~ $FINGERPRINT_RE ]] || die "invalid fingerprint (expected SHA256:...)"
+    [ "$dry_run" = 0 ] || die "sftp-key-del has no dry run"
+    lock
+    require_site "$site"
+    local user keys line fp kept="" found=0
+    user=$(state_get "$site" user)
+    keys="$SFTP_KEYS/$user"
+    [ -s "$keys" ] || fail "no keys for $site"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        fp=$(printf '%s\n' "$line" | ssh-keygen -l -f - 2>/dev/null | awk '{ print $2 }')
+        if [ "$fp" = "$want" ]; then
+            found=1
+        else
+            kept+="$line"$'\n'
+        fi
+    done < "$keys"
+    [ "$found" = 1 ] || fail "no key with fingerprint $want for $site"
+    backup_file "$keys"
+    if [ -n "$kept" ]; then
+        printf '%s' "$kept" > "$keys"
+        echo "key removed, $(grep -c . "$keys") left"
+    else
+        sftp_disable "$user"
+        echo "last key removed – SFTP disabled for $site"
+    fi
+}
+
+[ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-tls|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del ..."
 action=$1
 shift
 case "$action" in
@@ -505,5 +701,9 @@ case "$action" in
     site-add)  cmd_site_add "$@" ;;
     site-tls)  cmd_site_tls "$@" ;;
     site-del)  cmd_site_del "$@" ;;
+    sftp-setup)    cmd_sftp_setup "$@" ;;
+    sftp-key-list) cmd_sftp_key_list "$@" ;;
+    sftp-key-add)  cmd_sftp_key_add "$@" ;;
+    sftp-key-del)  cmd_sftp_key_del "$@" ;;
     *)         die "action not allowed: $action" ;;
 esac
