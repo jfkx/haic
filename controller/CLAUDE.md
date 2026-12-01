@@ -59,6 +59,31 @@ for operations only – haic is developed elsewhere (public repository
 - `dns_zone_delete` takes a zone out of service (data is archived) – only
   after explicit confirmation.
 
+## Certificates (role acme, same server as dns-primary)
+
+1. `cert_setup` once (after `dns_setup`): certbot credentials for the
+   haic-acme key, contact email, nginx reload hook, renewal timer.
+2. `cert_issue` – only `<zone>` and `*.<zone>` of zones managed by haic-dns on
+   that server (other names cannot be validated); hosts like www are covered
+   by the wildcard. Test with `staging=True` first, then issue for production
+   under a different certificate name.
+3. Renewal runs on the server (certbot timer); `cert_renew_test` checks it.
+- The zone must be delegated and port 53 open, otherwise Let's Encrypt
+  cannot see the challenge.
+
+## Websites (roles web + php)
+
+1. `web_setup` once: Debian default site off, unknown hosts dropped.
+2. `site_add` – own user and PHP-FPM pool per site, files in
+   `/srv/www/<site>/{public,tmp,logs}`. `site_tls` enables HTTPS with a
+   certificate that covers all names (HTTP then redirects).
+3. Open ports 80/443 (`firewall_allow http` / `https`) only after a site is
+   ready and with the user's confirmation.
+- Logs: `tail_log` with `nginx:<site>.access.log`, `nginx:<site>.error.log`,
+  `site-php:<site>`.
+- `site_delete` stops serving a site (configs backed up, files and user
+  kept) – only after explicit confirmation.
+
 ## Architecture in brief
 
 - Server roles: `web` (nginx), `php` (PHP-FPM), `db` (MariaDB),
