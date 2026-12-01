@@ -342,9 +342,11 @@ async def cert_delete(server: str, name: str) -> str:
 
 @write_tool(WRITE)
 async def web_setup(server: str) -> str:
-    """One-time (idempotent) nginx setup on a web server: disables the Debian
-    default site, drops requests for unknown hosts (HTTP 444, TLS handshake
-    rejected), TLS session settings."""
+    """Idempotent nginx setup on a web server: disables the Debian default
+    site, drops requests for unknown hosts (HTTP 444, TLS handshake
+    rejected), TLS session settings. Also brings existing sites up to date
+    with per-site files added by newer versions (e.g. logrotate) – run it
+    after helpers_update."""
     return _text(await _helper(server, "haic-web", "setup"))
 
 
