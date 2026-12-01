@@ -1,0 +1,157 @@
+"""Tests of haic-cert and haic-web: input validation and dry run.
+
+The dry run (HAIC_CERT_DRY_RUN / HAIC_WEB_DRY_RUN = 1) prints the certbot
+command / rendered configuration without touching the system; under sudo
+(uid 0) the variables are ignored.
+"""
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SBIN = Path(__file__).resolve().parents[1] / "server" / "sbin"
+
+
+def run(helper: str, *args: str) -> subprocess.CompletedProcess:
+    env = {**os.environ, "HAIC_CERT_DRY_RUN": "1", "HAIC_WEB_DRY_RUN": "1"}
+    return subprocess.run([str(SBIN / helper), *args], capture_output=True, text=True, env=env)
+
+
+def ok(helper: str, *args: str) -> str:
+    res = run(helper, *args)
+    assert res.returncode == 0, res.stderr
+    return res.stdout
+
+
+# ---------------------------------------------------------------- haic-cert
+
+def test_cert_issue_staging_command():
+    out = ok("haic-cert", "issue", "Example.CZ", "staging", "example.cz", "*.Example.cz.")
+    assert out.startswith("certbot certonly --non-interactive --agree-tos")
+    assert "--dns-rfc2136 --dns-rfc2136-credentials /etc/letsencrypt/haic/rfc2136.ini" in out
+    assert "--cert-name example.cz" in out
+    assert "--test-cert" in out
+    assert r"-d example.cz -d \*.example.cz" in out
+
+
+def test_cert_issue_production_has_no_test_cert():
+    assert "--test-cert" not in ok("haic-cert", "issue", "prod", "production", "example.cz")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("issue",),
+        ("issue", "name", "staging"),
+        ("issue", "name", "prod", "example.cz"),
+        ("issue", "-name", "staging", "example.cz"),
+        ("issue", "a..b", "staging", "example.cz"),
+        ("issue", "name", "staging", "example"),
+        ("issue", "name", "staging", "*example.cz"),
+        ("issue", "name", "staging", "a.*.example.cz"),
+        ("issue", "name", "staging", "example.cz;id"),
+        ("issue", "name", "staging", "--server=https://evil"),
+        ("issue", "name", "staging", *[f"d{i}.example.cz" for i in range(21)]),
+        ("setup",),
+        ("setup", "not-an-email"),
+        ("setup", "a@b"),
+        ("delete", "../x"),
+        ("delete",),
+        ("list", "x"),
+        ("renew-test", "--force"),
+        ("revoke", "x"),
+        (),
+    ],
+)
+def test_cert_rejects(args):
+    res = run("haic-cert", *args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+    assert res.stderr
+
+
+# ---------------------------------------------------------------- haic-web
+
+def test_site_add_php_http():
+    out = ok("haic-web", "site-add", "Example.CZ.", "8.4", "www.example.cz")
+    user = out.splitlines()[0].removeprefix("### user ")
+    assert user.startswith("w") and len(user) == 9
+    assert "server_name example.cz www.example.cz;" in out
+    assert "listen 443" not in out
+    assert "fastcgi_pass unix:/run/php/haic-example.cz.sock;" in out
+    assert "root /srv/www/example.cz/public;" in out
+    assert "[example.cz]" in out
+    assert f"user = {user}" in out
+    assert "php_admin_value[open_basedir] = /srv/www/example.cz/" in out
+
+
+def test_site_add_tls_redirects():
+    out = ok("haic-web", "site-add", "example.cz", "8.4", "--cert", "example.cz", "*.example.cz")
+    assert "return 301 https://$host$request_uri;" in out
+    assert "listen 443 ssl;" in out
+    assert "ssl_certificate /etc/letsencrypt/live/example.cz/fullchain.pem;" in out
+    assert "server_name example.cz *.example.cz;" in out
+
+
+def test_site_add_static_has_no_php():
+    out = ok("haic-web", "site-add", "static.cz", "none")
+    assert "fastcgi" not in out
+    assert "### pool" not in out
+    assert "try_files $uri $uri/ =404;" in out
+
+
+def test_site_user_is_stable():
+    a = ok("haic-web", "site-add", "example.cz", "none").splitlines()[0]
+    b = ok("haic-web", "site-add", "EXAMPLE.cz", "8.4").splitlines()[0]
+    c = ok("haic-web", "site-add", "other.cz", "none").splitlines()[0]
+    assert a == b != c
+
+
+def test_wildcard_alias_is_not_globbed(tmp_path):
+    (tmp_path / "x.example.cz").write_text("")
+    res = subprocess.run(
+        [str(SBIN / "haic-web"), "site-add", "example.cz", "none", "*.example.cz"],
+        capture_output=True, text=True, cwd=tmp_path, env={**os.environ, "HAIC_WEB_DRY_RUN": "1"},
+    )
+    assert "server_name example.cz *.example.cz;" in res.stdout
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("site-add", "example.cz"),
+        ("site-add", "example.cz", "8"),
+        ("site-add", "example.cz", "8.4.1"),
+        ("site-add", "example.cz", "latest"),
+        ("site-add", "example", "8.4"),
+        ("site-add", "../etc", "8.4"),
+        ("site-add", "ex_ample.cz", "8.4"),
+        ("site-add", "example.cz", "8.4", "--cert"),
+        ("site-add", "example.cz", "8.4", "--cert", "../x"),
+        ("site-add", "example.cz", "8.4", "bad host"),
+        ("site-add", "example.cz", "8.4", "example.cz"),
+        ("site-add", "example.cz", "8.4", "a.*.example.cz"),
+        ("site-add", "example.cz", "8.4", "example.cz;"),
+        ("site-add", "example.cz", "8.4", *[f"a{i}.example.cz" for i in range(21)]),
+        ("site-tls", "example.cz"),
+        ("site-tls", "example.cz", "../x"),
+        ("site-del",),
+        ("site-del", "example.cz", "--purge"),
+        ("site-show", "/etc/passwd"),
+        ("site-list", "x"),
+        ("setup", "x"),
+        ("exec", "id"),
+        (),
+    ],
+)
+def test_web_rejects(args):
+    res = run("haic-web", *args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+    assert res.stderr
+
+
+@pytest.mark.parametrize("src", ["site-php:../../etc", "site-php:example", "site-php:a/b.cz"])
+def test_logs_rejects_site_source(src):
+    res = run("haic-logs", src)
+    assert res.returncode == 2, res.stderr

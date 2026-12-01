@@ -1,0 +1,190 @@
+#!/bin/bash
+# haic-cert – Let's Encrypt certificates via certbot and DNS-01 (RFC2136).
+#
+# Usage:
+#   haic-cert setup <email>
+#   haic-cert list
+#   haic-cert issue <cert-name> <staging|production> <domain>...
+#   haic-cert renew-test
+#   haic-cert delete <cert-name>
+#
+# domain: a zone apex or its wildcard (example.cz, *.example.cz) of a zone
+# managed by haic-dns on this server – the haic-acme TSIG key may only write
+# TXT _acme-challenge.<zone>, so other names cannot be validated. Hosts such
+# as www.example.cz are covered by the wildcard.
+#
+# The TSIG secret is copied from /etc/bind/keys/haic-acme.key into the certbot
+# credentials file (root, 0600) and never printed. Renewal runs from certbot's
+# systemd timer on the server; a deploy hook reloads nginx.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-cert: $*" >&2; exit 2; }
+fail() { echo "haic-cert: $*" >&2; exit 1; }
+
+ACME_KEY=/etc/bind/keys/haic-acme.key
+ZONES_DIR=/etc/bind/haic/zones.d
+CONF_DIR=/etc/letsencrypt/haic
+CREDENTIALS=$CONF_DIR/rfc2136.ini
+SETTINGS=$CONF_DIR/haic.conf
+HOOK=/etc/letsencrypt/renewal-hooks/deploy/haic-nginx-reload
+WEB_STATE=/var/lib/haic/web
+PROPAGATION=30
+
+# Dry run (prints the certbot command) – only for an unprivileged user
+# (tests); under sudo the uid is 0 and the variable is ignored.
+dry_run=0
+if [ "$(id -u)" -ne 0 ] && [ "${HAIC_CERT_DRY_RUN:-}" = 1 ]; then
+    dry_run=1
+fi
+
+LABEL='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+TLD='([a-z]{2,63}|xn--[a-z0-9-]{1,59})'
+DOMAIN_RE="^($LABEL\\.)+$TLD\$"
+CERT_NAME_RE='^[a-z0-9][a-z0-9.-]{0,62}$'
+EMAIL_RE="^[a-z0-9_+-]+(\\.[a-z0-9_+-]+)*@($LABEL\\.)+$TLD\$"
+
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+
+valid_cert_name() { [[ $1 =~ $CERT_NAME_RE && $1 != *..* ]]; }
+
+need_certbot() {
+    command -v certbot >/dev/null || fail "certbot not installed (certbot, python3-certbot-dns-rfc2136)"
+}
+
+require_setup() {
+    [ -f "$CREDENTIALS" ] && [ -f "$SETTINGS" ] || fail "certificates not set up yet – run: haic-cert setup <email>"
+}
+
+cmd_setup() {
+    [ $# -eq 1 ] || die "usage: haic-cert setup <email>"
+    local email
+    email=$(lower "$1")
+    [[ ${#email} -le 254 && $email =~ $EMAIL_RE ]] || die "invalid email: $1"
+    [ "$dry_run" = 0 ] || die "setup has no dry run"
+    need_certbot
+    [ -f "$ACME_KEY" ] || fail "missing $ACME_KEY – run haic-dns setup on this server first"
+
+    local secret
+    secret=$(sed -n 's/^[[:space:]]*secret[[:space:]]*"\([^"]*\)";.*/\1/p' "$ACME_KEY")
+    [ -n "$secret" ] || fail "cannot read the secret from $ACME_KEY"
+
+    install -d -m 700 "$CONF_DIR"
+    local tmp
+    tmp=$(mktemp)
+    chmod 600 "$tmp"
+    printf '%s\n' \
+        "# Managed by haic-cert – do not edit by hand." \
+        "dns_rfc2136_server = 127.0.0.1" \
+        "dns_rfc2136_port = 53" \
+        "dns_rfc2136_name = haic-acme" \
+        "dns_rfc2136_secret = $secret" \
+        "dns_rfc2136_algorithm = HMAC-SHA256" > "$tmp"
+    install -o root -g root -m 600 "$tmp" "$CREDENTIALS"
+    printf 'email=%s\n' "$email" > "$tmp"
+    install -o root -g root -m 600 "$tmp" "$SETTINGS"
+    rm -f "$tmp"
+
+    install -d -m 755 "$(dirname "$HOOK")"
+    printf '%s\n' \
+        '#!/bin/sh' \
+        '# Managed by haic-cert – reload nginx after a certificate was issued or renewed.' \
+        'if systemctl is-active --quiet nginx; then' \
+        '    nginx -t -q && systemctl reload nginx' \
+        'fi' > "$HOOK"
+    chmod 755 "$HOOK"
+
+    systemctl enable --now certbot.timer >/dev/null 2>&1 || true
+    echo "certbot credentials for haic-acme installed, contact email $email"
+    echo "renewal timer: $(systemctl is-enabled certbot.timer 2>/dev/null || echo unknown)/$(systemctl is-active certbot.timer 2>/dev/null || echo unknown)"
+}
+
+cmd_list() {
+    [ $# -eq 0 ] || die "usage: haic-cert list"
+    need_certbot
+    certbot certificates 2>&1
+}
+
+cmd_issue() {
+    [ $# -ge 3 ] || die "usage: haic-cert issue <cert-name> <staging|production> <domain>..."
+    local name env
+    name=$(lower "$1")
+    env=$2
+    shift 2
+    valid_cert_name "$name" || die "invalid certificate name: $name"
+    case "$env" in staging|production) ;; *) die "environment must be staging or production" ;; esac
+    [ $# -le 20 ] || die "too many domains (max 20)"
+
+    local d zone domains=() zones=()
+    for d in "$@"; do
+        d=$(lower "${d%.}")
+        zone=${d#\*.}
+        [[ ${#zone} -le 253 && $zone =~ $DOMAIN_RE ]] || die "invalid domain: $d"
+        if [[ $d == \** ]] && [ "$d" != "*.$zone" ]; then
+            die "invalid wildcard: $d"
+        fi
+        domains+=("$d")
+        zones+=("$zone")
+    done
+
+    local args=(certonly --non-interactive --agree-tos --no-eff-email
+        --dns-rfc2136 --dns-rfc2136-credentials "$CREDENTIALS"
+        --dns-rfc2136-propagation-seconds "$PROPAGATION"
+        --cert-name "$name" --keep-until-expiring)
+    [ "$env" = staging ] && args+=(--test-cert)
+    for d in "${domains[@]}"; do
+        args+=(-d "$d")
+    done
+
+    if [ "$dry_run" = 1 ]; then
+        printf 'certbot'
+        printf ' %q' "${args[@]}" -m '<email>'
+        printf '\n'
+        return 0
+    fi
+
+    need_certbot
+    require_setup
+    for zone in "${zones[@]}"; do
+        [ -f "$ZONES_DIR/$zone.conf" ] \
+            || fail "zone $zone is not managed by haic-dns on this server (only <zone> and *.<zone> can be validated)"
+    done
+    local email
+    email=$(sed -n 's/^email=//p' "$SETTINGS")
+    certbot "${args[@]}" -m "$email" 2>&1
+    echo "---"
+    certbot certificates --cert-name "$name" 2>&1
+}
+
+cmd_renew_test() {
+    [ $# -eq 0 ] || die "usage: haic-cert renew-test"
+    need_certbot
+    require_setup
+    certbot renew --dry-run --no-random-sleep-on-renew 2>&1
+}
+
+cmd_delete() {
+    [ $# -eq 1 ] || die "usage: haic-cert delete <cert-name>"
+    local name
+    name=$(lower "$1")
+    valid_cert_name "$name" || die "invalid certificate name: $name"
+    [ "$dry_run" = 0 ] || die "delete has no dry run"
+    need_certbot
+    [ -d "/etc/letsencrypt/live/$name" ] || fail "no such certificate: $name"
+    local users
+    users=$(grep -lx "cert=$name" "$WEB_STATE"/*.env 2>/dev/null | xargs -r -n1 basename | sed 's/\.env$//' || true)
+    [ -z "$users" ] || fail "certificate $name is used by sites: $(echo $users) – switch them first (site-tls)"
+    certbot delete --non-interactive --cert-name "$name" 2>&1
+}
+
+[ $# -ge 1 ] || die "usage: haic-cert setup|list|issue|renew-test|delete ..."
+action=$1
+shift
+case "$action" in
+    setup)      cmd_setup "$@" ;;
+    list)       cmd_list "$@" ;;
+    issue)      cmd_issue "$@" ;;
+    renew-test) cmd_renew_test "$@" ;;
+    delete)     cmd_delete "$@" ;;
+    *)          die "action not allowed: $action" ;;
+esac

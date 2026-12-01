@@ -92,7 +92,9 @@ with roles from the inventory, never with a hard-coded hostname.
   (outside git).
 - **On servers:** dedicated user `haic`, key-only login, no root over SSH;
   `sudoers` allows only the helper scripts `/usr/local/sbin/haic-*`.
-- **Config templates** (nginx vhost, FPM pool, zone) in the repository.
+- **Config templates** (nginx vhost, FPM pool, zone) are rendered by the
+  helpers themselves (heredocs in `server/sbin/`), so they are signed and
+  deployed together with the helper.
 - Secrets (SSH keys, TSIG keys, DB passwords) never in the repository.
 
 ### DNS
@@ -118,8 +120,8 @@ with roles from the inventory, never with a hard-coded hostname.
 
 1. **Phase 1 (done):** inventory, SSH access, read-only tools.
 2. **Phase 2 (in progress):** write operations with backup, check and
-   rollback – firewall, packages, DNS (`haic-dns`) done; certificates,
-   nginx/PHP, MariaDB to do.
+   rollback – firewall, packages, DNS (`haic-dns`), certificates
+   (`haic-cert`), websites (`haic-web`) done; secondary DNS, MariaDB to do.
 3. Composite operations (hosting account: vhost + FPM pool + DB + DNS +
    certificate), audit log.
 
@@ -214,7 +216,9 @@ PR changing server/sbin → user merges into main
 - `uv run pytest` – inventory, ssh argument quoting, helper input
   validation (helpers run locally with invalid inputs and must exit 2),
   the `haic-update` signing chain (temporary key, `HAIC_TEST_ROOT`),
-  `haic-dns` rendering (dry run `HAIC_DNS_DRY_RUN=1`, non-root only).
+  rendering of `haic-dns`, `haic-cert` and `haic-web` (dry runs
+  `HAIC_DNS_DRY_RUN`, `HAIC_CERT_DRY_RUN`, `HAIC_WEB_DRY_RUN` = 1, honoured
+  for non-root only).
 - CI runs the tests on every PR (`.github/workflows/tests.yml`) and builds
   the image when code or `docker/` changes (`docker.yml`). There is no
   Docker in the development container.

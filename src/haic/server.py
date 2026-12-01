@@ -20,8 +20,9 @@ BASE_INSTRUCTIONS = """\
 Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on Debian 13.
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
-Write tools: helpers_update, package_install, firewall_*, dns_setup,
-dns_zone_add/delete, dns_record_add/delete; all others are read-only.
+Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
+dns_record_add/delete, cert_setup/issue/delete, web_setup, site_add/tls/delete;
+all others are read-only.
 """
 
 
@@ -151,7 +152,8 @@ async def list_dir(server: str, path: str) -> str:
 async def tail_log(server: str, source: str, lines: int = 100) -> str:
     """Last N lines of a log (max 2000). Sources:
     journal:<service> (nginx, named, mariadb, certbot, phpX.Y-fpm),
-    nginx:<file.log> (e.g. nginx:error.log), php-fpm:<X.Y>, letsencrypt."""
+    nginx:<file.log> (e.g. nginx:error.log, <site>.access.log, <site>.error.log),
+    php-fpm:<X.Y>, letsencrypt, site-php:<site> (PHP error log of a site)."""
     return _text(await _helper(server, "haic-logs", source, str(lines)))
 
 
@@ -277,6 +279,98 @@ async def dns_record_delete(
     type, with values only that one (values format as in dns_record_add)."""
     args = ["record-del", zone, name, type, *(values or [])]
     return _text(await _helper(server, "haic-dns", *args))
+
+
+@mcp.tool(annotations=WRITE)
+async def cert_setup(server: str, email: str) -> str:
+    """One-time setup of certbot on an acme server (must also be the
+    dns-primary): credentials for the haic-acme TSIG key (never printed),
+    contact email for Let's Encrypt, deploy hook that reloads nginx, renewal
+    timer. Requires dns_setup first."""
+    return _text(await _helper(server, "haic-cert", "setup", email))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def cert_list(server: str) -> str:
+    """Certificates on the server (certbot certificates): names, domains,
+    expiry, paths."""
+    return _text(await _helper(server, "haic-cert", "list"))
+
+
+@mcp.tool(annotations=WRITE)
+async def cert_issue(server: str, name: str, domains: list[str], staging: bool = True) -> str:
+    """Issue (or keep, if not due) a Let's Encrypt certificate via DNS-01.
+    domains: only a zone apex and/or its wildcard of zones managed by haic-dns
+    on this server, e.g. ["example.cz", "*.example.cz"] – hosts like www are
+    covered by the wildcard. staging=True uses the Let's Encrypt staging CA
+    (untrusted, no rate limits) – use it to test, then issue with
+    staging=False under another name. Renewal is automatic on the server."""
+    env = "staging" if staging else "production"
+    return _text(await _helper(server, "haic-cert", "issue", name, env, *domains, timeout=300))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def cert_renew_test(server: str) -> str:
+    """Dry run of certificate renewal (certbot renew --dry-run against the
+    staging CA) – checks that automatic renewal will work."""
+    return _text(await _helper(server, "haic-cert", "renew-test", timeout=600))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def cert_delete(server: str, name: str) -> str:
+    """Delete a certificate (certbot delete). Refused while a site uses it."""
+    return _text(await _helper(server, "haic-cert", "delete", name))
+
+
+@mcp.tool(annotations=WRITE)
+async def web_setup(server: str) -> str:
+    """One-time (idempotent) nginx setup on a web server: disables the Debian
+    default site, drops requests for unknown hosts (HTTP 444, TLS handshake
+    rejected), TLS session settings."""
+    return _text(await _helper(server, "haic-web", "setup"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def site_list(server: str) -> str:
+    """Sites managed by haic-web (name, PHP version, certificate, aliases)."""
+    return _text(await _helper(server, "haic-web", "site-list"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def site_show(server: str, site: str) -> str:
+    """Site details: state, rendered nginx vhost, PHP-FPM pool, directory."""
+    return _text(await _helper(server, "haic-web", "site-show", site))
+
+
+@mcp.tool(annotations=WRITE)
+async def site_add(
+    server: str, site: str, php: str, aliases: list[str] | None = None, cert: str | None = None
+) -> str:
+    """Create a site: own system user and PHP-FPM pool (open_basedir),
+    /srv/www/<site>/{public,tmp,logs}, nginx vhost; checked with nginx -t /
+    php-fpm -t and rolled back on failure. php: installed version ("8.4") or
+    "none" for a static site. aliases: further hostnames (www.example.cz,
+    *.example.cz). cert: certificate name (must cover all names) to enable
+    HTTPS with a redirect from HTTP; can be added later with site_tls."""
+    args = ["site-add", site, php]
+    if cert:
+        args += ["--cert", cert]
+    args += aliases or []
+    return _text(await _helper(server, "haic-web", *args))
+
+
+@mcp.tool(annotations=WRITE)
+async def site_tls(server: str, site: str, cert: str) -> str:
+    """Enable HTTPS for a site with a certificate (must cover the site and all
+    aliases; HTTP then redirects to HTTPS), or cert="off" to serve HTTP only."""
+    return _text(await _helper(server, "haic-web", "site-tls", site, cert))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def site_delete(server: str, site: str) -> str:
+    """Remove a site from nginx and PHP-FPM – it stops being served. Files in
+    /srv/www/<site> and the site user are kept; configs are backed up."""
+    return _text(await _helper(server, "haic-web", "site-del", site))
 
 
 async def _release() -> release.Release:

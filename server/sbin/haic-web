@@ -1,0 +1,509 @@
+#!/bin/bash
+# haic-web – websites on nginx + PHP-FPM.
+#
+# Usage:
+#   haic-web setup
+#   haic-web site-list
+#   haic-web site-show <site>
+#   haic-web site-add <site> <php-version|none> [--cert <cert-name>] [<alias>...]
+#   haic-web site-tls <site> <cert-name|off>
+#   haic-web site-del <site>
+#
+# site: the primary domain (example.cz); aliases are further hostnames
+# (www.example.cz, *.example.cz). php-version: an installed PHP-FPM version
+# (8.4) or "none" for a static site.
+#
+# Each site gets its own system user and PHP-FPM pool (open_basedir to its
+# directory), files in /srv/www/<site>/{public,tmp,logs}. nginx and PHP-FPM
+# configuration is rendered from a state file (/var/lib/haic/web/<site>.env);
+# every change is checked with nginx -t / php-fpm -t and rolled back on
+# failure. site-del removes the configuration only – files and the user stay.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-web: $*" >&2; exit 2; }
+fail() { echo "haic-web: $*" >&2; exit 1; }
+
+STATE_DIR=/var/lib/haic/web
+SITES_ROOT=/srv/www
+NGINX_AVAILABLE=/etc/nginx/sites-available
+NGINX_ENABLED=/etc/nginx/sites-enabled
+NGINX_GLOBAL=/etc/nginx/conf.d/haic.conf
+LE_LIVE=/etc/letsencrypt/live
+BACKUP_DIR=/var/backups/haic/web
+
+# Dry run (prints the rendered configuration) – only for an unprivileged user
+# (tests); under sudo the uid is 0 and the variable is ignored.
+dry_run=0
+if [ "$(id -u)" -ne 0 ] && [ "${HAIC_WEB_DRY_RUN:-}" = 1 ]; then
+    dry_run=1
+fi
+
+LABEL='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+TLD='([a-z]{2,63}|xn--[a-z0-9-]{1,59})'
+DOMAIN_RE="^($LABEL\\.)+$TLD\$"
+CERT_NAME_RE='^[a-z0-9][a-z0-9.-]{0,62}$'
+PHP_RE='^[0-9]\.[0-9]$'
+
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+
+# Results go to REPLY (die inside $(...) would not exit the script).
+norm_site() {
+    local s
+    s=$(lower "${1%.}")
+    [[ ${#s} -le 200 && $s =~ $DOMAIN_RE ]] || die "invalid site name: $1"
+    REPLY=$s
+}
+
+norm_alias() {
+    local a base
+    a=$(lower "${1%.}")
+    base=${a#\*.}
+    [[ ${#base} -le 253 && $base =~ $DOMAIN_RE ]] || die "invalid alias: $1"
+    if [[ $a == \** ]] && [ "$a" != "*.$base" ]; then
+        die "invalid wildcard alias: $1"
+    fi
+    REPLY=$a
+}
+
+valid_cert_name() { [[ $1 =~ $CERT_NAME_RE && $1 != *..* ]]; }
+
+site_user() { printf 'w%s' "$(printf '%s' "$1" | sha1sum | cut -c1-8)"; }
+
+# ------------------------------------------------------------- rendering
+
+render_pool() { # <site> <user> <php>
+    local site=$1 user=$2 dir="$SITES_ROOT/$1"
+    cat <<EOF
+; Managed by haic-web – do not edit by hand.
+[$site]
+user = $user
+group = $user
+listen = /run/php/haic-$site.sock
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0660
+
+pm = ondemand
+pm.max_children = 10
+pm.process_idle_timeout = 30s
+pm.max_requests = 500
+
+chdir = /
+php_admin_value[open_basedir] = $dir/
+php_admin_value[upload_tmp_dir] = $dir/tmp
+php_admin_value[session.save_path] = $dir/tmp
+php_admin_value[sys_temp_dir] = $dir/tmp
+php_admin_value[error_log] = $dir/logs/php-error.log
+php_admin_flag[log_errors] = on
+php_admin_value[memory_limit] = 256M
+php_admin_value[upload_max_filesize] = 64M
+php_admin_value[post_max_size] = 64M
+EOF
+}
+
+render_locations() { # <site> <php>
+    local site=$1 php=$2
+    if [ "$php" = none ]; then
+        cat <<'EOF'
+    location / {
+        try_files $uri $uri/ =404;
+    }
+EOF
+    else
+        cat <<EOF
+    location / {
+        try_files \$uri \$uri/ /index.php?\$query_string;
+    }
+
+    location ~ \\.php\$ {
+        try_files \$uri =404;
+        fastcgi_split_path_info ^(.+\\.php)(/.+)\$;
+        fastcgi_pass unix:/run/php/haic-$site.sock;
+        fastcgi_index index.php;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
+        fastcgi_param DOCUMENT_ROOT \$realpath_root;
+    }
+EOF
+    fi
+    cat <<'EOF'
+
+    location ~ /\.(?!well-known/) {
+        deny all;
+    }
+EOF
+}
+
+render_vhost() { # <site> <php> <cert|-> <names>
+    local site=$1 php=$2 cert=$3 names=$4 dir="$SITES_ROOT/$1"
+    local index="index.html"
+    [ "$php" = none ] || index="index.php index.html"
+    echo "# Managed by haic-web – do not edit by hand."
+    if [ "$cert" = - ]; then
+        cat <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $names;
+EOF
+    else
+        cat <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $names;
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name $names;
+
+    ssl_certificate $LE_LIVE/$cert/fullchain.pem;
+    ssl_certificate_key $LE_LIVE/$cert/privkey.pem;
+EOF
+    fi
+    cat <<EOF
+
+    root $dir/public;
+    index $index;
+    access_log /var/log/nginx/$site.access.log;
+    error_log /var/log/nginx/$site.error.log;
+    client_max_body_size 64m;
+
+EOF
+    render_locations "$site" "$php"
+    echo "}"
+}
+
+# ------------------------------------------------------------- helpers
+
+require_tools() {
+    command -v nginx >/dev/null || fail "nginx not installed"
+}
+
+php_fpm() { printf 'php-fpm%s' "$1"; }
+
+require_php() { # <version>
+    [ "$1" = none ] && return 0
+    command -v "php-fpm$1" >/dev/null && [ -d "/etc/php/$1/fpm/pool.d" ] \
+        || fail "PHP-FPM $1 is not installed (package php$1-fpm)"
+}
+
+state_get() { # <site> <key>
+    sed -n "s/^$2=//p" "$STATE_DIR/$1.env"
+}
+
+lock() {
+    install -d -m 755 /run/lock
+    exec 9>/run/lock/haic-web.lock
+    flock -w 60 9 || fail "another haic-web operation is running"
+}
+
+backup_file() { # <file>
+    [ -e "$1" ] || return 0
+    install -d -m 700 "$BACKUP_DIR"
+    cp -pP "$1" "$BACKUP_DIR/$(basename "$1").$(date +%Y%m%d-%H%M%S)"
+}
+
+check_cert() { # <cert> <names...> – the certificate must exist and cover all names
+    local cert=$1 sans n parent
+    shift
+    [ -f "$LE_LIVE/$cert/fullchain.pem" ] || fail "no such certificate: $cert (issue it with haic-cert first)"
+    sans=$(openssl x509 -in "$LE_LIVE/$cert/fullchain.pem" -noout -ext subjectAltName 2>/dev/null \
+        | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p')
+    for n in "$@"; do
+        parent=${n#*.}
+        if ! grep -qxF "$n" <<<"$sans" && ! { [[ $n != \** ]] && grep -qxF "*.$parent" <<<"$sans"; }; then
+            fail "certificate $cert does not cover $n (it has: $(echo $sans))"
+        fi
+    done
+}
+
+# Writes vhost + pool for a site from its state, checks and reloads; restores
+# the previous files if a check fails.
+apply_site() { # <site>
+    local site=$1 user php cert aliases names
+    user=$(state_get "$site" user)
+    php=$(state_get "$site" php)
+    cert=$(state_get "$site" cert)
+    aliases=$(state_get "$site" aliases)
+    names="$site${aliases:+ $aliases}"
+    [ -n "$cert" ] || cert=-
+
+    local vhost="$NGINX_AVAILABLE/haic-$site.conf" link="$NGINX_ENABLED/haic-$site.conf"
+    local pool="" old_php
+    old_php=$(state_get "$site" php_applied 2>/dev/null || true)
+    [ "$php" = none ] || pool="/etc/php/$php/fpm/pool.d/haic-$site.conf"
+
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    [ -e "$vhost" ] && cp -p "$vhost" "$tmpdir/vhost.old"
+    [ -n "$pool" ] && [ -e "$pool" ] && cp -p "$pool" "$tmpdir/pool.old"
+    backup_file "$vhost"
+    [ -n "$pool" ] && backup_file "$pool"
+
+    render_vhost "$site" "$php" "$cert" "$names" > "$tmpdir/vhost.new"
+    install -o root -g root -m 644 "$tmpdir/vhost.new" "$vhost"
+    ln -sfn "$vhost" "$link"
+    if [ -n "$pool" ]; then
+        render_pool "$site" "$user" "$php" > "$tmpdir/pool.new"
+        install -o root -g root -m 644 "$tmpdir/pool.new" "$pool"
+    fi
+
+    local ok=1
+    nginx -t -q 2>"$tmpdir/nginx.err" || ok=0
+    if [ "$ok" = 1 ] && [ -n "$pool" ]; then
+        "$(php_fpm "$php")" -t 2>"$tmpdir/php.err" >/dev/null || ok=0
+    fi
+    if [ "$ok" = 0 ]; then
+        cat "$tmpdir/nginx.err" "$tmpdir/php.err" 2>/dev/null >&2 || true
+        if [ -e "$tmpdir/vhost.old" ]; then cp -p "$tmpdir/vhost.old" "$vhost"; else rm -f "$vhost" "$link"; fi
+        if [ -n "$pool" ]; then
+            if [ -e "$tmpdir/pool.old" ]; then cp -p "$tmpdir/pool.old" "$pool"; else rm -f "$pool"; fi
+        fi
+        rm -rf "$tmpdir"
+        return 1
+    fi
+    rm -rf "$tmpdir"
+
+    # PHP version changed: remove the pool of the previous version.
+    if [ -n "$old_php" ] && [ "$old_php" != none ] && [ "$old_php" != "$php" ]; then
+        rm -f "/etc/php/$old_php/fpm/pool.d/haic-$site.conf"
+        systemctl reload "php$old_php-fpm" || true
+    fi
+    [ -n "$pool" ] && systemctl reload "php$php-fpm"
+    systemctl reload nginx
+    sed -i '/^php_applied=/d' "$STATE_DIR/$site.env"
+    echo "php_applied=$php" >> "$STATE_DIR/$site.env"
+    return 0
+}
+
+# ------------------------------------------------------------- actions
+
+cmd_setup() {
+    [ $# -eq 0 ] || die "usage: haic-web setup"
+    [ "$dry_run" = 0 ] || die "setup has no dry run"
+    require_tools
+    lock
+    install -d -o root -g root -m 755 "$STATE_DIR" "$SITES_ROOT"
+    install -d -m 700 "$BACKUP_DIR"
+
+    local tmp changed=0
+    tmp=$(mktemp)
+    cat > "$tmp" <<'EOF'
+# Managed by haic-web – do not edit by hand.
+ssl_session_cache shared:haic_ssl:10m;
+ssl_session_timeout 1d;
+ssl_session_tickets off;
+
+# Requests for unknown hosts are dropped (no default website).
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    return 444;
+}
+
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}
+EOF
+    local old_global="" old_default=""
+    if ! cmp -s "$tmp" "$NGINX_GLOBAL"; then
+        if [ -e "$NGINX_GLOBAL" ]; then old_global=$(mktemp); cp -p "$NGINX_GLOBAL" "$old_global"; fi
+        backup_file "$NGINX_GLOBAL"
+        install -o root -g root -m 644 "$tmp" "$NGINX_GLOBAL"
+        changed=1
+    fi
+    rm -f "$tmp"
+    if [ -e "$NGINX_ENABLED/default" ]; then
+        old_default=$(readlink "$NGINX_ENABLED/default" || true)
+        backup_file "$NGINX_ENABLED/default"
+        rm -f "$NGINX_ENABLED/default"
+        changed=1
+        echo "default site disabled"
+    fi
+
+    if ! nginx -t -q; then
+        nginx -t || true
+        if [ -n "$old_global" ]; then cp -p "$old_global" "$NGINX_GLOBAL"; else rm -f "$NGINX_GLOBAL"; fi
+        [ -n "$old_default" ] && ln -sfn "$old_default" "$NGINX_ENABLED/default"
+        fail "nginx configuration check failed, previous state restored"
+    fi
+    [ -z "$old_global" ] || rm -f "$old_global"
+    [ "$changed" = 0 ] || systemctl reload nginx
+    echo "nginx: haic defaults active (unknown hosts dropped), sites: $(find "$STATE_DIR" -name '*.env' | wc -l)"
+}
+
+cmd_site_list() {
+    [ $# -eq 0 ] || die "usage: haic-web site-list"
+    local f site
+    for f in "$STATE_DIR"/*.env; do
+        [ -e "$f" ] || continue
+        site=$(basename "$f" .env)
+        printf '%s php=%s cert=%s aliases=%s\n' "$site" \
+            "$(state_get "$site" php)" "$(state_get "$site" cert)" "$(state_get "$site" aliases)"
+    done
+}
+
+cmd_site_show() {
+    [ $# -eq 1 ] || die "usage: haic-web site-show <site>"
+    norm_site "$1"
+    local site=$REPLY php
+    [ -f "$STATE_DIR/$site.env" ] || fail "no such site: $site"
+    php=$(state_get "$site" php)
+    echo "### state"
+    grep -v '^php_applied=' "$STATE_DIR/$site.env"
+    echo "### $NGINX_AVAILABLE/haic-$site.conf"
+    cat "$NGINX_AVAILABLE/haic-$site.conf"
+    if [ "$php" != none ]; then
+        echo "### /etc/php/$php/fpm/pool.d/haic-$site.conf"
+        cat "/etc/php/$php/fpm/pool.d/haic-$site.conf"
+    fi
+    echo "### $SITES_ROOT/$site"
+    ls -la "$SITES_ROOT/$site"
+}
+
+cmd_site_add() {
+    [ $# -ge 2 ] || die "usage: haic-web site-add <site> <php-version|none> [--cert <cert-name>] [<alias>...]"
+    norm_site "$1"
+    local site=$REPLY php=$2 cert="" aliases=()
+    shift 2
+    [[ $php == none || $php =~ $PHP_RE ]] || die "invalid PHP version: $php (e.g. 8.4 or none)"
+    while [ $# -gt 0 ]; do
+        if [ "$1" = --cert ]; then
+            [ $# -ge 2 ] || die "--cert needs a certificate name"
+            cert=$(lower "$2")
+            valid_cert_name "$cert" || die "invalid certificate name: $2"
+            shift 2
+        else
+            norm_alias "$1"
+            [ "$REPLY" != "$site" ] || die "alias equals the site name: $1"
+            aliases+=("$REPLY")
+            shift
+        fi
+    done
+    [ ${#aliases[@]} -le 20 ] || die "too many aliases (max 20)"
+    local user names all_names=("$site" "${aliases[@]}")
+    user=$(site_user "$site")
+    names="${all_names[*]}"
+
+    if [ "$dry_run" = 1 ]; then
+        echo "### user $user"
+        echo "### vhost"
+        render_vhost "$site" "$php" "${cert:--}" "$names"
+        if [ "$php" != none ]; then
+            echo "### pool"
+            render_pool "$site" "$user" "$php"
+        fi
+        return 0
+    fi
+
+    require_tools
+    require_php "$php"
+    lock
+    [ -d "$STATE_DIR" ] || fail "web not set up yet – run: haic-web setup"
+    [ ! -e "$STATE_DIR/$site.env" ] || fail "site already exists: $site"
+    local f n
+    for f in "$STATE_DIR"/*.env; do
+        [ -e "$f" ] || continue
+        for n in "${all_names[@]}"; do
+            if grep -E "^(site|aliases)=" "$f" | cut -d= -f2- | tr ' ' '\n' | grep -qxF "$n"; then
+                fail "$n is already used by site $(basename "$f" .env)"
+            fi
+        done
+    done
+    [ -z "$cert" ] || check_cert "$cert" "${all_names[@]}"
+
+    if ! id "$user" >/dev/null 2>&1; then
+        useradd --system --no-create-home --home-dir "$SITES_ROOT/$site" \
+            --shell /usr/sbin/nologin --comment "haic site $site" "$user"
+    fi
+    install -d -o "$user" -g www-data -m 2750 "$SITES_ROOT/$site" "$SITES_ROOT/$site/public"
+    install -d -o "$user" -g "$user" -m 700 "$SITES_ROOT/$site/tmp" "$SITES_ROOT/$site/logs"
+    if [ -z "$(ls -A "$SITES_ROOT/$site/public")" ]; then
+        printf '<!doctype html><title>%s</title><p>%s is ready.</p>\n' "$site" "$site" \
+            > "$SITES_ROOT/$site/public/index.html"
+        chown "$user:www-data" "$SITES_ROOT/$site/public/index.html"
+        chmod 640 "$SITES_ROOT/$site/public/index.html"
+    fi
+
+    printf 'site=%s\nuser=%s\nphp=%s\naliases=%s\ncert=%s\n' \
+        "$site" "$user" "$php" "${aliases[*]}" "$cert" > "$STATE_DIR/$site.env"
+    if ! apply_site "$site"; then
+        rm -f "$STATE_DIR/$site.env"
+        fail "configuration check failed, site $site not added (files and user kept)"
+    fi
+    echo "site $site added (user $user, php $php${cert:+, certificate $cert})"
+    echo "root: $SITES_ROOT/$site/public"
+}
+
+cmd_site_tls() {
+    [ $# -eq 2 ] || die "usage: haic-web site-tls <site> <cert-name|off>"
+    norm_site "$1"
+    local site=$REPLY cert
+    cert=$(lower "$2")
+    [ "$cert" = off ] || valid_cert_name "$cert" || die "invalid certificate name: $2"
+    [ "$dry_run" = 0 ] || die "site-tls has no dry run"
+    require_tools
+    lock
+    [ -f "$STATE_DIR/$site.env" ] || fail "no such site: $site"
+    local old alias_list=()
+    read -r -a alias_list <<<"$(state_get "$site" aliases)"
+    old=$(state_get "$site" cert)
+    if [ "$cert" = off ]; then
+        cert=""
+    else
+        check_cert "$cert" "$site" "${alias_list[@]}"
+    fi
+    sed -i "s/^cert=.*/cert=$cert/" "$STATE_DIR/$site.env"
+    if ! apply_site "$site"; then
+        sed -i "s/^cert=.*/cert=$old/" "$STATE_DIR/$site.env"
+        fail "configuration check failed, TLS of $site unchanged"
+    fi
+    echo "site $site: TLS ${cert:-off}"
+}
+
+cmd_site_del() {
+    [ $# -eq 1 ] || die "usage: haic-web site-del <site>"
+    norm_site "$1"
+    local site=$REPLY php
+    [ "$dry_run" = 0 ] || die "site-del has no dry run"
+    require_tools
+    lock
+    [ -f "$STATE_DIR/$site.env" ] || fail "no such site: $site"
+    php=$(state_get "$site" php)
+    local vhost="$NGINX_AVAILABLE/haic-$site.conf" pool="/etc/php/$php/fpm/pool.d/haic-$site.conf"
+    backup_file "$vhost"
+    backup_file "$STATE_DIR/$site.env"
+    rm -f "$NGINX_ENABLED/haic-$site.conf" "$vhost"
+    if [ "$php" != none ] && [ -e "$pool" ]; then
+        backup_file "$pool"
+        rm -f "$pool"
+        systemctl reload "php$php-fpm" || true
+    fi
+    nginx -t -q || fail "nginx configuration check failed after removing $site"
+    systemctl reload nginx
+    rm -f "$STATE_DIR/$site.env"
+    echo "site $site removed from nginx/PHP-FPM; files in $SITES_ROOT/$site and user $(site_user "$site") kept"
+}
+
+[ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-tls|site-del ..."
+action=$1
+shift
+case "$action" in
+    setup)     cmd_setup "$@" ;;
+    site-list) cmd_site_list "$@" ;;
+    site-show) cmd_site_show "$@" ;;
+    site-add)  cmd_site_add "$@" ;;
+    site-tls)  cmd_site_tls "$@" ;;
+    site-del)  cmd_site_del "$@" ;;
+    *)         die "action not allowed: $action" ;;
+esac
