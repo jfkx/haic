@@ -1,12 +1,12 @@
 #!/bin/bash
-# Sestaví balík pomocných skriptů server/sbin/haic-* pro podpis.
+# Builds the bundle of helper scripts server/sbin/haic-* for signing.
 #
-# Použití: scripts/build-bundle.sh <výstupní-adresář>
+# Usage: scripts/build-bundle.sh <out-dir>
 #
-# Výstup: <dir>/bundle.tar (MANIFEST + sbin/haic-*) a <dir>/MANIFEST.
-# Verze = poslední commit měnící server/sbin, timestamp = jeho čas (ochrana
-# proti rollbacku). Stejný obsah tak dává stejnou verzi.
-# Balík se staví jen z čistého stromu, aby podpis odpovídal commitu.
+# Output: <dir>/bundle.tar (MANIFEST + sbin/haic-*) and <dir>/MANIFEST.
+# Version = last commit touching server/sbin, timestamp = its time (rollback
+# protection), so the same content gives the same version.
+# Built only from a clean tree so that the signature matches the commit.
 set -euo pipefail
 
 [ $# -eq 1 ] || { echo "usage: $0 <out-dir>" >&2; exit 2; }

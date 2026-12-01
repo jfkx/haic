@@ -1,10 +1,10 @@
 #!/bin/bash
-# haic-logs – posledních N řádků logu povolených služeb.
+# haic-logs – last N lines of logs of the allowed services.
 #
-# Použití: haic-logs <zdroj> [řádků]   (výchozí 100, max 2000)
-# Zdroje:
-#   journal:<služba>   journal služby (nginx, named, mariadb, phpX.Y-fpm, certbot)
-#   nginx:<soubor.log> soubor v /var/log/nginx (např. nginx:error.log)
+# Usage: haic-logs <source> [lines]   (default 100, max 2000)
+# Sources:
+#   journal:<service>  service journal (nginx, named, mariadb, phpX.Y-fpm, certbot)
+#   nginx:<file.log>   file in /var/log/nginx (e.g. nginx:error.log)
 #   php-fpm:<X.Y>      /var/log/phpX.Y-fpm.log
 #   letsencrypt        /var/log/letsencrypt/letsencrypt.log
 set -euo pipefail

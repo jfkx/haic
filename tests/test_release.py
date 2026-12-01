@@ -26,7 +26,7 @@ def test_fetch_from_url(tmp_path):
     assert rel.bundle == b"bundle"
     assert rel.signature == b"sig"
 
-    # druhé stažení použije existující cache a vidí novou verzi
+    # a second fetch reuses the existing cache and sees the new version
     (src / "MANIFEST").write_text("version=def5678\ntimestamp=2\n")
     git(src, "commit", "-qam", "r2")
     rel = asyncio.run(release.fetch(url=f"file://{src}", git_dir=cache))

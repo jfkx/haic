@@ -1,10 +1,10 @@
 #!/bin/bash
-# haic-service – stav, kontrola konfigurace a reload/restart povolených služeb.
+# haic-service – status, config test and reload/restart of the allowed services.
 #
-# Použití: haic-service status|check|reload|restart <služba>
-# Služby:  nginx, named, mariadb, phpX.Y-fpm
+# Usage:    haic-service status|check|reload|restart <service>
+# Services: nginx, named, mariadb, phpX.Y-fpm
 #
-# reload/restart vždy nejdřív zkontroluje konfiguraci a při chybě nic neudělá.
+# reload/restart always tests the configuration first and does nothing if it fails.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 

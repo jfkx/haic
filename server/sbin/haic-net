@@ -1,8 +1,8 @@
 #!/bin/bash
-# haic-net – síťový stav serveru (jen čtení).
+# haic-net – network state of the server (read-only).
 #
-# Použití: haic-net listen     naslouchající TCP/UDP sockety a procesy
-#          haic-net firewall   ufw, nftables ruleset, případně legacy iptables
+# Usage: haic-net listen     listening TCP/UDP sockets and processes
+#        haic-net firewall   ufw, nftables ruleset, legacy iptables if any
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -14,7 +14,7 @@ section() { printf '\n### %s\n' "$1"; }
 
 case "$1" in
     listen)
-        # proto stav recv-q send-q lokální-adresa vzdálená-adresa proces
+        # proto state recv-q send-q local-address peer-address process
         ss -H -tulpn | sort -k1,1 -k5,5
         ;;
     firewall)
@@ -32,7 +32,7 @@ case "$1" in
             section "nft"
             echo "nft not installed"
         fi
-        # Pravidla v legacy iptables (mimo nftables) – jen pokud nějaká jsou.
+        # Rules in legacy iptables (outside nftables) – only if there are any.
         if command -v iptables-legacy-save >/dev/null 2>&1; then
             legacy=$(iptables-legacy-save 2>/dev/null | grep -E '^-A ' || true)
             if [ -n "$legacy" ]; then

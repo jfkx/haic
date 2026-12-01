@@ -1,4 +1,4 @@
-# Ověří, že jde postavit obraz provozního kontejneru (bez publikování).
+# Checks that the controller image builds (without publishing it).
 name: docker
 
 on:

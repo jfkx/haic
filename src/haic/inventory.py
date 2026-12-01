@@ -1,4 +1,4 @@
-"""Načtení a validace inventáře serverů (inventory.yaml)."""
+"""Loading and validating the server inventory (inventory.yaml)."""
 
 from __future__ import annotations
 
@@ -115,7 +115,7 @@ def parse(text: str) -> Inventory:
 
 
 def load(path: str | Path | None = None) -> Inventory:
-    """Načte inventář; bez cesty z konfigurace instance ($HAIC_CONFIG)."""
+    """Load the inventory; without a path from the instance config ($HAIC_CONFIG)."""
     if path is None:
         try:
             path = config.load().inventory_path

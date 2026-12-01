@@ -1,25 +1,25 @@
 #!/bin/bash
-# haic-dns – autoritativní DNS (bind9): nastavení, zóny a záznamy.
+# haic-dns – authoritative DNS (bind9): setup, zones and records.
 #
-# Použití:
+# Usage:
 #   haic-dns setup
 #   haic-dns zone-list
-#   haic-dns zone-show <zóna>
-#   haic-dns zone-add <zóna> <primární-ns> <kontakt-email> [<ip-ns>...]
-#   haic-dns zone-del <zóna>
-#   haic-dns record-add <zóna> <jméno> <typ> <ttl> <hodnota>...
-#   haic-dns record-del <zóna> <jméno> <typ> [<hodnota>...]
+#   haic-dns zone-show <zone>
+#   haic-dns zone-add <zone> <primary-ns> <contact-email> [<ns-ip>...]
+#   haic-dns zone-del <zone>
+#   haic-dns record-add <zone> <name> <type> <ttl> <value>...
+#   haic-dns record-del <zone> <name> <type> [<value>...]
 #
-# jméno: @ (vrchol zóny) nebo relativní jméno (www, _dmarc, *.dev)
-# typy a hodnoty:
-#   A <ipv4> | AAAA <ipv6> | CNAME <host> | NS <host> | MX <priorita> <host>
-#   TXT <text> | SRV <priorita> <váha> <port> <host> | CAA <0|128> <tag> <hodnota>
-# <ip-ns>: adresy primárního NS, pokud leží uvnitř zakládané zóny (glue).
+# name: @ (zone apex) or a relative name (www, _dmarc, *.dev)
+# types and values:
+#   A <ipv4> | AAAA <ipv6> | CNAME <host> | NS <host> | MX <priority> <host>
+#   TXT <text> | SRV <priority> <weight> <port> <host> | CAA <0|128> <tag> <value>
+# <ns-ip>: addresses of the primary NS if it lies inside the new zone (glue).
 #
-# Bezpečnost: všechny vstupy se validují dřív, než se sáhne na systém.
-# TSIG klíče se generují na serveru a nikdy se nevypisují. Záznamy se mění
-# přes nsupdate (klíč haic-ddns, jen z localhostu); zóny se nemažou, data
-# se archivují do /var/backups/haic/dns.
+# Security: all inputs are validated before the system is touched. TSIG keys
+# are generated on the server and never printed. Records are changed via
+# nsupdate (key haic-ddns, localhost only); zones are never deleted, their
+# data is archived to /var/backups/haic/dns.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -33,14 +33,14 @@ BACKUPDIR=/var/backups/haic/dns
 CATALOG=catalog.haic
 KEYS=(haic-ddns haic-acme haic-xfr)
 
-# Náhled bez zásahu do systému – jen pro neprivilegovaného uživatele (testy);
-# pod sudo je uid 0 a proměnná se ignoruje.
+# Dry run without touching the system – only for an unprivileged user (tests);
+# under sudo the uid is 0 and the variable is ignored.
 dry_run=0
 if [ "$(id -u)" -ne 0 ] && [ "${HAIC_DNS_DRY_RUN:-}" = 1 ]; then
     dry_run=1
 fi
 
-# ---------------------------------------------------------------- validace
+# ---------------------------------------------------------------- validation
 
 LABEL='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
 ULABEL='[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?'
@@ -55,7 +55,7 @@ EMAIL_LOCAL_RE='^[a-z0-9_+-]+(\.[a-z0-9_+-]+)*$'
 
 lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
 
-# Funkce norm_* ukládají výsledek do REPLY (die v $(...) by neukončil skript).
+# norm_* functions store their result in REPLY (die inside $(...) would not exit the script).
 norm_zone() {
     local z
     z=$(lower "${1%.}")
@@ -70,7 +70,7 @@ norm_host() {
     REPLY="$h."
 }
 
-norm_owner() { # <zóna> <jméno>
+norm_owner() { # <zone> <name>
     local zone=$1 name
     name=$(lower "$2")
     if [ "$name" = "@" ]; then
@@ -78,7 +78,7 @@ norm_owner() { # <zóna> <jméno>
         return
     fi
     if [[ $name == *. ]]; then
-        # absolutní jméno (s tečkou na konci) musí ležet v zóně
+        # an absolute name (trailing dot) must lie inside the zone
         name=${name%.}
         if [ "$name" = "$zone" ]; then
             REPLY="$zone."
@@ -95,8 +95,8 @@ is_uint() { [[ $1 =~ ^[0-9]{1,5}$ ]] && [ "$1" -le "$2" ]; }
 
 is_ipv6() { local a; a=$(lower "$1"); [[ $a == *:* && $a =~ $IPV6_RE ]]; }
 
-# Sestaví RDATA pro typ záznamu do RDATA.
-build_rdata() { # <typ> <hodnota>...
+# Build the RDATA for a record type into RDATA.
+build_rdata() { # <type> <value>...
     local type=$1
     shift
     case "$type" in
@@ -145,7 +145,7 @@ build_rdata() { # <typ> <hodnota>...
     esac
 }
 
-# ---------------------------------------------------------------- pomocné
+# ---------------------------------------------------------------- helpers
 
 require_tools() {
     local c
@@ -165,13 +165,13 @@ lock() {
     flock -w 60 9 || fail "another haic-dns operation is running"
 }
 
-backup() { # <soubor> – kopie s časovou značkou
+backup() { # <file> – timestamped copy
     [ -f "$1" ] || return 0
     install -d -m 700 "$BACKUPDIR"
     cp -p "$1" "$BACKUPDIR/$(basename "$1").$(date +%Y%m%d-%H%M%S)"
 }
 
-install_file() { # <obsah> <cíl> <vlastník> <práva>
+install_file() { # <content> <target> <owner> <mode>
     local tmp
     tmp=$(mktemp)
     printf '%s' "$1" > "$tmp"
@@ -188,9 +188,9 @@ regen_zones_conf() {
     install_file "$out" "$CONFDIR/zones.conf" root:bind 644
 }
 
-zone_stanza() { # <zóna>
+zone_stanza() { # <zone>
     cat <<EOF
-// Spravuje haic-dns – neupravovat ručně.
+// Managed by haic-dns – do not edit by hand.
 zone "$1" {
     type primary;
     file "$ZONEDIR/$1.zone";
@@ -204,7 +204,7 @@ zone "$1" {
 EOF
 }
 
-zone_file() { # <zóna> <ns> <rname> <glue-jméno> <ip>...
+zone_file() { # <zone> <ns> <rname> <glue-name> <ip>...
     local zone=$1 ns=$2 rname=$3 glue=$4 ip
     shift 4
     printf '$TTL 3600\n'
@@ -223,7 +223,7 @@ zone_file() { # <zóna> <ns> <rname> <glue-jméno> <ip>...
 
 catalog_label() { printf '%s' "$1." | sha1sum | cut -c1-40; }
 
-nsupdate_run() { # <skript>
+nsupdate_run() { # <script>
     if [ "$dry_run" = 1 ]; then
         printf '%s' "$1"
         return 0
@@ -231,7 +231,7 @@ nsupdate_run() { # <skript>
     local since
     since=$(date '+%Y-%m-%d %H:%M:%S')
     if ! printf '%s' "$1" | nsupdate -k "$KEYDIR/haic-ddns.key"; then
-        # Důvod odmítnutí (např. chybějící adresa cíle MX) je jen v logu bindu.
+        # The reason for a refusal (e.g. MX target without address) is only in the named log.
         local reason
         reason=$(journalctl -u named.service --since "$since" --no-pager -o cat 2>/dev/null \
             | grep -E "update|refused|has no address|not allowed|failed" | tail -n 5 || true)
@@ -240,13 +240,13 @@ nsupdate_run() { # <skript>
     fi
 }
 
-show_rrset() { # <fqdn> <typ>
+show_rrset() { # <fqdn> <type>
     [ "$dry_run" = 1 ] && return 0
     echo "--- $1 $2:"
     dig +norec +noall +answer @127.0.0.1 "$1" "$2" || true
 }
 
-# ---------------------------------------------------------------- akce
+# ---------------------------------------------------------------- actions
 
 cmd_setup() {
     [ $# -eq 0 ] || die "usage: haic-dns setup"
@@ -279,7 +279,7 @@ version IN TXT \"2\"
 " "$ZONEDIR/$CATALOG.zone" bind:bind 644
     fi
 
-    install_file "// Spravuje haic-dns – neupravovat ručně.
+    install_file "// Managed by haic-dns – do not edit by hand.
 $keys_conf
 zone \"$CATALOG\" {
     type primary;
@@ -293,13 +293,13 @@ include \"$CONFDIR/zones.conf\";
 " "$CONFDIR/haic.conf" root:bind 644
     [ -f "$CONFDIR/zones.conf" ] || regen_zones_conf
 
-    local options="// Spravuje haic-dns (haic-dns setup) – ruční změny budou přepsány.
+    local options="// Managed by haic-dns (haic-dns setup) – manual changes will be overwritten.
 options {
     directory \"/var/cache/bind\";
     listen-on { any; };
     listen-on-v6 { any; };
 
-    // jen autoritativní server
+    // authoritative-only server
     recursion no;
     dnssec-validation no;
     allow-query { any; };
@@ -390,7 +390,7 @@ cmd_zone_add() {
         [[ $ip =~ $IPV4_RE ]] || is_ipv6 "$ip" || die "invalid NS address: $ip"
     done
 
-    # NS uvnitř zóny potřebuje adresu (glue), jinak ho nejde použít.
+    # An in-zone NS needs an address (glue), otherwise it cannot be used.
     local glue=""
     if [ "$ns" = "$zone." ] || [[ $ns == *".$zone." ]]; then
         [ $# -ge 1 ] || die "primary NS $ns is inside $zone – give its address(es)"
@@ -482,7 +482,7 @@ send
     echo "zone $zone removed, data archived in $BACKUPDIR (*.$stamp)"
 }
 
-cmd_record() { # add|del <zóna> <jméno> <typ> ...
+cmd_record() { # add|del <zone> <name> <type> ...
     local op=$1
     shift
     if [ "$op" = add ]; then

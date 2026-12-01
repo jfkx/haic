@@ -1,11 +1,11 @@
-# Provozní kontejner haic (ovládací instance): Claude Code + MCP server haic.
+# haic controller container (controller instance): Claude Code + haic MCP server.
 #
-# Build z veřejného repozitáře (viz examples/controller/compose.yaml):
+# Built from the public repository (see examples/controller/compose.yaml):
 #   context: https://github.com/jfkx/haic.git#main, dockerfile: docker/Dockerfile
 #
-# Kód je v obrazu jen pro čtení (/opt/haic), aktualizace = nový build.
-# Konfigurace instance (/etc/haic) a domovský adresář (/home/haic: přihlášení
-# Claude Code, SSH klíč instance) jsou volume.
+# The code is read-only in the image (/opt/haic); update = new build. The
+# instance configuration (/etc/haic) and the home directory (/home/haic:
+# Claude Code login, instance SSH key) are volumes.
 FROM debian:13-slim
 
 ARG HAIC_UID=1000
@@ -17,18 +17,18 @@ RUN apt-get update \
         ca-certificates curl git openssh-client python3 less \
     && rm -rf /var/lib/apt/lists/*
 
-# uv (pevná verze) – jen pro instalaci závislostí při buildu.
+# uv (pinned version) – only for installing dependencies during the build.
 RUN curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" \
         | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
 
-# Claude Code mimo domovský adresář (ten je volume), bez automatických
-# aktualizací – verze se mění jen novým buildem obrazu.
+# Claude Code outside the home directory (which is a volume), without
+# auto-updates – the version changes only with a new image build.
 RUN mkdir -p /opt/claude \
     && curl -fsSL https://claude.ai/install.sh | HOME=/opt/claude bash \
     && chmod -R a+rX /opt/claude \
     && /opt/claude/.local/bin/claude --version
 
-# Kód haic a jeho závislosti (bez dev závislostí).
+# haic code and its dependencies (without dev dependencies).
 COPY . /opt/haic
 WORKDIR /opt/haic
 RUN UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy \
@@ -42,8 +42,8 @@ RUN groupadd -g "${HAIC_GID}" haic \
 
 COPY docker/entrypoint.sh /usr/local/bin/haic-entrypoint
 COPY docker/claude-wrapper.sh /usr/local/bin/claude
-# Zákazy pro Claude Code s nejvyšší prioritou (nejdou přebít uživatelským ani
-# projektovým nastavením) – soubor patří rootovi.
+# Claude Code deny rules with the highest precedence (user or project
+# settings cannot override them) – the file is owned by root.
 COPY docker/managed-settings.json /etc/claude-code/managed-settings.json
 
 ENV HAIC_CONFIG=/etc/haic \
@@ -51,10 +51,10 @@ ENV HAIC_CONFIG=/etc/haic \
     PATH=/opt/haic/.venv/bin:$PATH
 
 USER haic
-# Pracovní adresář Claude Code je ~/controller ve volume (ukládá se tam např.
-# schválení MCP serveru); vytváří ho entrypoint a `claude` (obal) se do něj
-# přepne. WORKDIR je samotný domov – adresář uvnitř volume by Docker při
-# startu vytvořil jako root.
+# The Claude Code working directory is ~/controller in the volume (it stores
+# e.g. the MCP server approval); the entrypoint creates it and `claude` (the
+# wrapper) switches into it. WORKDIR is the home itself – a directory inside
+# the volume would be created by Docker as root at start.
 WORKDIR /home/haic
 ENTRYPOINT ["/usr/local/bin/haic-entrypoint"]
 CMD ["sleep", "infinity"]

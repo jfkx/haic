@@ -1,29 +1,30 @@
 # haic
-Hosting AI Controler
+Hosting AI Controller
 
-Správa webhostingových serverů (nginx, PHP-FPM, bind9, MariaDB, certbot na
-Debianu 13) pomocí Claude Code přes vlastní MCP server. Podrobnosti viz
-[CLAUDE.md](CLAUDE.md).
+Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot on
+Debian 13) with Claude Code through a dedicated MCP server. See
+[CLAUDE.md](CLAUDE.md) for details.
 
 ```sh
-cp examples/haic.env .env   # konfigurace instance (HAIC_CONFIG → inventory.yaml, notes.md)
-uv sync            # závislosti
-uv run pytest      # testy
-uv run haic-mcp    # MCP server (stdio), registrovaný v .mcp.json
-scripts/bootstrap-server.sh admin@server sudo       # bootstrap serveru (root)
+cp examples/haic.env .env   # instance config (HAIC_CONFIG → inventory.yaml, notes.md)
+uv sync                     # dependencies
+uv run pytest               # tests
+uv run haic-mcp             # MCP server (stdio), registered in .mcp.json
+scripts/bootstrap-server.sh admin@server sudo   # server bootstrap (root)
 ```
 
-## Provozní kontejner (ovládací instance)
+## Controller container (controller instance)
 
-Vzor nasazení je v [`examples/controller/`](examples/controller/): obraz se
-staví přímo z tohoto repozitáře, konfigurace instance (`config/`) a domovský
-adresář (`home/` – přihlášení Claude Code, SSH klíč) jsou volume.
+The deployment template is in [`examples/controller/`](examples/controller/):
+the image is built straight from this repository; the instance configuration
+(`config/`) and the home directory (`home/` – Claude Code login, SSH key) are
+volumes.
 
 ```sh
 cp -r examples/controller ~/haic-<instance> && cd ~/haic-<instance>
 cp env.example .env && $EDITOR .env    # HAIC_INSTANCE, HAIC_UID, HAIC_GID
 mkdir -p home config                    # + config/inventory.yaml, notes.md
 docker compose up -d --build
-docker compose logs haic                # veřejný SSH klíč instance → bootstrap
+docker compose logs haic                # instance public SSH key → bootstrap
 docker compose exec haic claude
 ```

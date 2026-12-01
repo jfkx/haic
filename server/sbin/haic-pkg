@@ -1,18 +1,18 @@
 #!/bin/bash
-# haic-pkg – stav a instalace balíčků z povoleného seznamu.
+# haic-pkg – status and installation of packages from an allowlist.
 #
-# Použití: haic-pkg status
-#          haic-pkg updates
-#          haic-pkg install <balíček>...
+# Usage: haic-pkg status
+#        haic-pkg updates
+#        haic-pkg install <package>...
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
 
 die() { echo "haic-pkg: $*" >&2; exit 2; }
 
-# Povolené balíčky (celý název musí odpovídat).
+# Allowed packages (the whole name must match).
 ALLOWED_RE='^(nginx|nginx-common|libnginx-mod-[a-z0-9-]+|bind9|bind9-utils|bind9-dnsutils|bind9-doc|mariadb-server|mariadb-client|mariadb-backup|certbot|python3-certbot-dns-rfc2136|php[0-9]\.[0-9]-[a-z0-9]+|php-[a-z0-9]+|composer|curl|unzip)$'
-# Vzory pro výpis stavu.
+# Patterns for the status listing.
 STATUS_PATTERNS=('nginx*' 'libnginx-mod-*' 'php*' 'bind9*' 'mariadb-*' 'certbot' 'python3-certbot*' 'composer')
 
 [ $# -ge 1 ] || die "usage: haic-pkg status|updates|install <pkg>..."

@@ -1,11 +1,12 @@
-# Podepíše balík pomocných skriptů server/sbin/haic-* a zveřejní ho ve větvi
-# helpers-release, odkud ho haic nasazuje na servery (haic-update ověří podpis).
+# Signs the bundle of helper scripts server/sbin/haic-* and publishes it on
+# the helpers-release branch, from where haic deploys it to servers
+# (haic-update verifies the signature).
 #
-# Bezpečnost:
-# - Soukromý klíč je secret HAIC_SIGNING_KEY v Environment "helpers-release",
-#   které má povolené jen větev main (Deployment branches) a volitelně
-#   vyžaduje ruční schválení (Required reviewers).
-# - Do main se změny dostávají jen přes PR schválený člověkem.
+# Security:
+# - The private key is the secret HAIC_SIGNING_KEY in the Environment
+#   "helpers-release", which allows only the main branch (Deployment
+#   branches) and optionally requires manual approval (Required reviewers).
+# - Changes reach main only through PRs merged by a human.
 name: sign-helpers
 
 on:

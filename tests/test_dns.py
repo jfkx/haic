@@ -1,7 +1,7 @@
-"""Testy helperu haic-dns: validace vstupů a náhled (HAIC_DNS_DRY_RUN=1).
+"""Tests of the haic-dns helper: input validation and dry run (HAIC_DNS_DRY_RUN=1).
 
-Náhled vypíše vygenerovanou zónu / skript pro nsupdate a na systém nesahá;
-pod sudo (uid 0) se proměnná ignoruje.
+The dry run prints the generated zone / nsupdate script without touching the
+system; under sudo (uid 0) the variable is ignored.
 """
 
 import os
@@ -53,7 +53,7 @@ def test_record_add(args, expected):
 def test_long_txt_is_split():
     line = update_line("record-add", "example.cz", "@", "TXT", "300", "a" * 600)
     chunks = line.split(" IN TXT ", 1)[1].split(" ")
-    assert [len(c) for c in chunks] == [257, 257, 92]  # 255 + uvozovky
+    assert [len(c) for c in chunks] == [257, 257, 92]  # 255 + quotes
 
 
 def test_record_del():
@@ -93,15 +93,15 @@ def test_generated_zone_passes_named_checkzone(tmp_path):
 @pytest.mark.parametrize(
     "args",
     [
-        ("zone-add", "example", "ns1.example.net", "h@example.net"),            # bez TLD
+        ("zone-add", "example", "ns1.example.net", "h@example.net"),            # no TLD
         ("zone-add", "-example.cz", "ns1.example.net", "h@example.net"),
         ("zone-add", "ex_ample.cz", "ns1.example.net", "h@example.net"),
         ("zone-add", "example.cz;", "ns1.example.net", "h@example.net"),
         ("zone-add", "example.cz", "ns1 .example.net", "h@example.net"),
         ("zone-add", "example.cz", "ns1.example.net", "not-an-email"),
         ("zone-add", "example.cz", "ns1.example.net", "a\"b@example.net"),
-        ("zone-add", "example.cz", "ns1.example.cz", "h@example.net"),           # NS v zóně bez IP
-        ("zone-add", "example.cz", "ns1.example.net", "h@example.net", "192.0.2.1"),  # IP k cizímu NS
+        ("zone-add", "example.cz", "ns1.example.cz", "h@example.net"),           # in-zone NS without address
+        ("zone-add", "example.cz", "ns1.example.net", "h@example.net", "192.0.2.1"),  # address for an out-of-zone NS
         ("zone-add", "example.cz", "ns1.example.cz", "h@example.net", "999.1.1.1"),
         ("zone-add", "example.cz"),
         ("record-add", "example.cz", "www", "A", "300", "192.0.2.256"),
@@ -120,7 +120,7 @@ def test_generated_zone_passes_named_checkzone(tmp_path):
         ("record-add", "example.cz", "www", "CAA", "300", "1", "issue", "x"),
         ("record-add", "example.cz", "www", "CNAME", "300", "bad host"),
         ("record-add", "example.cz", "w w", "A", "300", "192.0.2.1"),
-        ("record-add", "example.cz", "www.other.cz.", "A", "300", "192.0.2.1"),  # mimo zónu
+        ("record-add", "example.cz", "www.other.cz.", "A", "300", "192.0.2.1"),  # outside the zone
         ("record-add", "example.cz", "a.*.b", "A", "300", "192.0.2.1"),
         ("record-add", "example.cz", "www", "A", "300"),
         ("record-del", "example.cz", "www", "SOA"),

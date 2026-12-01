@@ -1,16 +1,16 @@
 #!/bin/bash
-# Bootstrap existujícího serveru přes SSH. Vyžaduje root – spouští člověk.
+# Bootstrap of an existing server over SSH. Needs root – run by a human.
 #
-# Použití: scripts/bootstrap-server.sh <ssh-cíl> [způsob] [veřejné-klíče]
-#   veřejné-klíče: soubor s klíči ovládacích instancí, které se smí
-#            přihlásit jako haic (nahradí authorized_keys; výchozí
+# Usage: scripts/bootstrap-server.sh <ssh-target> [method] [public-keys]
+#   public-keys: file with the keys of the controller instances allowed to
+#            log in as haic (replaces authorized_keys; default
 #            ~/.ssh/id_ed25519.pub)
-#   způsob:  sudo            (výchozí) cíl má sudo bez hesla
-#            root            přihlášení přímo jako root
-#            docker:<image>  cíl má sudo jen na docker; root se získá přes
-#                            kontejner z lokálního image s chroot do / hostu
+#   method:  sudo            (default) the target has passwordless sudo
+#            root            log in directly as root
+#            docker:<image>  the target has sudo only for docker; root comes
+#                            from a container of a local image with chroot to /
 #
-#   např.: scripts/bootstrap-server.sh admin@web1.example.com sudo
+#   e.g.: scripts/bootstrap-server.sh admin@web1.example.com sudo
 set -euo pipefail
 
 [ $# -ge 1 ] && [ $# -le 3 ] || { echo "usage: $0 <ssh-target> [sudo|root|docker:<image>] [pubkeys-file]" >&2; exit 2; }
@@ -25,7 +25,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "$repo/scripts/bootstrap-bundle.sh" "$tmp/bootstrap.tar" "$pubkeys"
 
-# shellcheck disable=SC2016  # rozbalí se až na serveru
+# shellcheck disable=SC2016  # expanded on the server
 remote_sh='d=$(mktemp -d) && tar -xf - -C "$d" && sh "$d/bootstrap.sh" "$d"; rc=$?; rm -rf "$d"; exit $rc'
 
 case "$via" in

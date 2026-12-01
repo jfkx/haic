@@ -1,4 +1,4 @@
-"""Spouštění pomocných skriptů haic-* na serverech přes OpenSSH."""
+"""Running the haic-* helper scripts on servers over OpenSSH."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from .inventory import Server
 HELPER_DIR = "/usr/local/sbin"
 _HELPER_RE = re.compile(r"^haic-[a-z]+$")
 
-MAX_OUTPUT = 200_000  # znaků; delší výstup se ořízne
+MAX_OUTPUT = 200_000  # characters; longer output is truncated
 
 
 class RemoteError(RuntimeError):
@@ -40,7 +40,7 @@ def control_dir() -> Path:
 
 
 def ssh_argv(server: Server, remote_argv: list[str], *, ctl: Path | None = None) -> list[str]:
-    """Sestaví příkaz ssh; argumenty pro vzdálený shell jsou quotované."""
+    """Build the ssh command; arguments for the remote shell are quoted."""
     argv = [
         "ssh",
         "-o", "BatchMode=yes",
@@ -99,12 +99,12 @@ async def run(
 async def helper(
     server: Server, name: str, *args: str, timeout: float = 60, input: bytes | None = None
 ) -> Result:
-    """Spustí /usr/local/sbin/<name> přes sudo na serveru (volitelně s daty na stdin)."""
+    """Run /usr/local/sbin/<name> via sudo on the server (optionally with stdin data)."""
     return await run(server, helper_argv(name, list(args)), timeout=timeout, input=input)
 
 
 def parse_kv(text: str) -> dict:
-    """Převede výstup klíč=hodnota (s tečkovou notací) na vnořený slovník."""
+    """Turn key=value output (with dot notation) into a nested dict."""
     result: dict = {}
     for line in text.splitlines():
         key, sep, value = line.partition("=")

@@ -1,9 +1,10 @@
-"""Podepsaný balík helperů z větve helpers-release (publikuje ho CI).
+"""Signed helper bundle from the helpers-release branch (published by CI).
 
-Balík se stahuje z veřejného repozitáře (HAIC_RELEASE_URL) do vlastní cache
-(bare repo v ~/.cache/haic/release.git), nezávisle na tom, odkud běží kód –
-v provozním kontejneru kód není git checkout. Pravost zajišťuje podpis,
-který ověřuje haic-update na serveru, ne zdroj stahování.
+The bundle is fetched from the public repository (HAIC_RELEASE_URL) into a
+dedicated cache (bare repo in ~/.cache/haic/release.git), independent of
+where the code runs – in the controller container the code is not a git
+checkout. Authenticity comes from the signature, verified by haic-update on
+the server, not from the download source.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ class Release:
         return self.manifest.get("version", "")
 
     def payload(self) -> bytes:
-        """Tar pro `haic-update install` (bundle.tar + bundle.tar.sig)."""
+        """Tar for `haic-update install` (bundle.tar + bundle.tar.sig)."""
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
             for name, data in (("bundle.tar", self.bundle), ("bundle.tar.sig", self.signature)):
@@ -80,7 +81,7 @@ async def _git(*args: str, git_dir: Path) -> bytes:
 
 
 async def fetch(url: str | None = None, git_dir: Path | None = None) -> Release:
-    """Stáhne aktuální stav větve helpers-release."""
+    """Fetch the current state of the helpers-release branch."""
     url = url or release_url()
     git_dir = git_dir or cache_dir()
     if not (git_dir / "HEAD").exists():
