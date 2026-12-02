@@ -1,0 +1,190 @@
+#!/bin/bash
+# haic-guard – fail2ban jails for the services managed by haic.
+#
+# Usage:
+#   haic-guard setup
+#   haic-guard status
+#   haic-guard unban <ip>
+#
+# Jails (only for services installed on the server):
+#   nginx-forbidden    error logs of all sites: requests blocked by a rule –
+#                      scanners probing /.env, /.git, ... (5 in 10 min → 1 h)
+#   nginx-botsearch    access logs: 404 on typical scanner paths (5 in 10 min → 1 h)
+#   nginx-bad-request  access logs: malformed requests (10 in 10 min → 1 h)
+#   haic-named-axfr    refused zone transfers (AXFR, TCP only) (3 in 1 h → 1 day)
+#   recidive           repeat offenders across jails (fail2ban defaults: 1 week)
+#
+# No jail for refused DNS queries: they come over UDP, where the source can be
+# forged – a ban could be turned against legitimate resolvers. bind limits
+# abuse by response rate limiting instead (haic-dns setup).
+# Private networks and localhost are never banned.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-guard: $*" >&2; exit 2; }
+fail() { echo "haic-guard: $*" >&2; exit 1; }
+
+# Server-side audit trail: every write action goes to the journal (tag haic).
+audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
+JAIL=/etc/fail2ban/jail.d/haic.conf
+FILTER=/etc/fail2ban/filter.d/haic-named-axfr.conf
+IGNORE="127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7"
+IPV4_RE='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
+IPV6_RE='^[0-9a-fA-F:]{2,39}$'
+
+# Dry run (prints the rendered configuration) – only for an unprivileged user
+# (tests); under sudo the uid is 0 and the variable is ignored.
+dry_run=0
+if [ "$(id -u)" -ne 0 ] && [ "${HAIC_GUARD_DRY_RUN:-}" = 1 ]; then
+    dry_run=1
+fi
+
+render_filter() {
+    cat <<'EOF'
+# Managed by haic-guard – do not edit by hand.
+# Refused zone transfers. AXFR always uses TCP, so the source address cannot
+# be forged (unlike refused UDP queries, which are deliberately not banned).
+[Definition]
+failregex = ^client @\S+ <HOST>#\d+(?: \([^)]*\))?: zone transfer '[^']+/AXFR/[^']+' denied$
+ignoreregex =
+
+[Init]
+journalmatch = _SYSTEMD_UNIT=named.service
+EOF
+}
+
+render_jail() { # <with nginx 0|1> <with named 0|1>
+    echo "# Managed by haic-guard – do not edit by hand."
+    if [ "$1" = 1 ]; then
+        cat <<EOF
+
+[nginx-forbidden]
+enabled  = true
+port     = http,https
+logpath  = /var/log/nginx/*error.log
+maxretry = 5
+findtime = 10m
+bantime  = 1h
+ignoreip = $IGNORE
+
+[nginx-botsearch]
+enabled  = true
+port     = http,https
+logpath  = /var/log/nginx/*access.log
+maxretry = 5
+findtime = 10m
+bantime  = 1h
+ignoreip = $IGNORE
+
+[nginx-bad-request]
+enabled  = true
+port     = http,https
+logpath  = /var/log/nginx/*access.log
+maxretry = 10
+findtime = 10m
+bantime  = 1h
+ignoreip = $IGNORE
+EOF
+    fi
+    if [ "$2" = 1 ]; then
+        cat <<EOF
+
+[haic-named-axfr]
+enabled  = true
+filter   = haic-named-axfr
+backend  = systemd
+port     = domain
+protocol = tcp
+maxretry = 3
+findtime = 1h
+bantime  = 1d
+ignoreip = $IGNORE
+EOF
+    fi
+    cat <<EOF
+
+[recidive]
+enabled  = true
+ignoreip = $IGNORE
+EOF
+}
+
+cmd_setup() {
+    [ $# -eq 0 ] || die "usage: haic-guard setup"
+    local with_nginx=0 with_named=0
+    if [ "$dry_run" = 1 ]; then
+        render_filter
+        echo "### jail"
+        render_jail 1 1
+        return 0
+    fi
+    command -v fail2ban-client >/dev/null || fail "fail2ban not installed (package fail2ban)"
+    command -v nginx >/dev/null && with_nginx=1
+    command -v named >/dev/null && with_named=1
+
+    install -d -m 700 /var/backups/haic/guard
+    local f old_jail="" old_filter=""
+    for f in "$JAIL" "$FILTER"; do
+        [ -e "$f" ] && cp -p "$f" "/var/backups/haic/guard/$(basename "$f").$(date +%Y%m%d-%H%M%S)"
+    done
+    if [ -e "$JAIL" ]; then old_jail=$(mktemp); cp -p "$JAIL" "$old_jail"; fi
+    if [ -e "$FILTER" ]; then old_filter=$(mktemp); cp -p "$FILTER" "$old_filter"; fi
+
+    if [ "$with_named" = 1 ]; then
+        render_filter > "$FILTER"
+        chmod 644 "$FILTER"
+    fi
+    render_jail "$with_nginx" "$with_named" > "$JAIL"
+    chmod 644 "$JAIL"
+
+    if ! fail2ban-client -t >/dev/null 2>&1; then
+        fail2ban-client -t 2>&1 | tail -n 5 >&2 || true
+        if [ -n "$old_jail" ]; then cp -p "$old_jail" "$JAIL"; else rm -f "$JAIL"; fi
+        if [ -n "$old_filter" ]; then cp -p "$old_filter" "$FILTER"; elif [ "$with_named" = 1 ]; then rm -f "$FILTER"; fi
+        rm -f "$old_jail" "$old_filter"
+        fail "fail2ban configuration test failed, previous state restored"
+    fi
+    rm -f "$old_jail" "$old_filter"
+    systemctl enable --now fail2ban >/dev/null 2>&1 || true
+    fail2ban-client reload >/dev/null
+    echo "fail2ban: haic jails active – $(fail2ban-client status | sed -n 's/.*Jail list:[[:space:]]*//p')"
+}
+
+cmd_status() {
+    [ $# -eq 0 ] || die "usage: haic-guard status"
+    [ "$dry_run" = 0 ] || die "status has no dry run"
+    command -v fail2ban-client >/dev/null || fail "fail2ban not installed"
+    local jails j
+    jails=$(fail2ban-client status | sed -n 's/.*Jail list:[[:space:]]*//p' | tr -d ' ' | tr ',' ' ')
+    for j in $jails; do
+        fail2ban-client status "$j" | awk -v j="$j" '
+            /Currently failed/ { failed = $NF }
+            /Total failed/     { tfailed = $NF }
+            /Currently banned/ { banned = $NF }
+            /Total banned/     { tbanned = $NF }
+            /Banned IP list/   { sub(/.*Banned IP list:[[:space:]]*/, ""); ips = $0 }
+            END { printf "%-18s banned=%s (total %s) failed=%s (total %s)%s\n", j, banned, tbanned, failed, tfailed, (ips != "" ? "  ips: " ips : "") }'
+    done
+}
+
+cmd_unban() {
+    [ $# -eq 1 ] || die "usage: haic-guard unban <ip>"
+    [[ $1 =~ $IPV4_RE || ( $1 == *:* && $1 =~ $IPV6_RE ) ]] || die "invalid IP address: $1"
+    [ "$dry_run" = 0 ] || die "unban has no dry run"
+    command -v fail2ban-client >/dev/null || fail "fail2ban not installed"
+    local n
+    n=$(fail2ban-client unban "$1")
+    echo "unbanned $1 in $n jail(s)"
+}
+
+[ $# -ge 1 ] || die "usage: haic-guard setup|status|unban ..."
+action=$1
+shift
+case "$action" in setup|unban) audit "haic-guard $action $*" ;; esac
+case "$action" in
+    setup)  cmd_setup "$@" ;;
+    status) cmd_status "$@" ;;
+    unban)  cmd_unban "$@" ;;
+    *)      die "action not allowed: $action" ;;
+esac

@@ -284,6 +284,14 @@ options {
     allow-query { any; };
     allow-transfer { none; };
     allow-update { none; };
+
+    // response rate limiting: blunts reflection/amplification abuse;
+    // safe against forged sources (unlike banning by source address)
+    rate-limit {
+        responses-per-second 20;
+        window 5;
+        exempt-clients { 127.0.0.1; ::1; };
+    };
 EOF
     if [ -n "$notify" ]; then
         printf '\n    // secondaries (haic-dns secondary-add)\n    also-notify { %s};\n' "$notify"

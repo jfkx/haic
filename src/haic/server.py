@@ -23,7 +23,8 @@ Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
 dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
 site_add/tls/delete/php_limits,
-sftp_setup, sftp_key_add/delete, db_setup/add/delete/password_rotate/backup/restore;
+sftp_setup, sftp_key_add/delete, db_setup/add/delete/password_rotate/backup/restore,
+guard_setup/unban;
 all others are read-only.
 """
 
@@ -155,7 +156,8 @@ async def tail_log(server: str, source: str, lines: int = 100) -> str:
     """Last N lines of a log (max 2000). Sources:
     journal:<service> (nginx, named, mariadb, certbot, phpX.Y-fpm),
     nginx:<file.log> (e.g. nginx:error.log, <site>.access.log, <site>.error.log),
-    php-fpm:<X.Y>, letsencrypt, site-php:<site> (PHP error log of a site)."""
+    php-fpm:<X.Y>, letsencrypt, site-php:<site> (PHP error log of a site),
+    haic (audit trail of the helpers), fail2ban (bans)."""
     return _text(await _helper(server, "haic-logs", source, str(lines)))
 
 
@@ -555,6 +557,29 @@ async def site_php_limits(
     if len(args) == 2:
         raise ToolError("give at least one of memory_mb, upload_mb, workers")
     return _text(await _helper(server, "haic-web", *args))
+
+
+@write_tool(WRITE)
+async def guard_setup(server: str) -> str:
+    """(Re)install the haic fail2ban jails for the services on the server:
+    nginx-forbidden (scanners probing /.env, /.git …), nginx-botsearch,
+    nginx-bad-request, haic-named-axfr (refused zone transfers, TCP only),
+    recidive. Private networks are never banned. Refused DNS queries are not
+    banned on purpose (UDP sources can be forged) – bind uses rate limiting."""
+    return _text(await _helper(server, "haic-guard", "setup"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def guard_status(server: str) -> str:
+    """fail2ban jails with current/total failures and bans, and banned IPs.
+    Details of bans: tail_log source "fail2ban"."""
+    return _text(await _helper(server, "haic-guard", "status"))
+
+
+@write_tool(WRITE)
+async def guard_unban(server: str, ip: str) -> str:
+    """Lift a fail2ban ban of an IP address in all jails."""
+    return _text(await _helper(server, "haic-guard", "unban", ip))
 
 
 async def _release() -> release.Release:

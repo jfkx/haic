@@ -590,6 +590,10 @@ cmd_site_add() {
         rm -f "$STATE_DIR/$site.env"
         fail "configuration check failed, site $site not added (files and user kept)"
     fi
+    # fail2ban expands the log globs of its jails at (re)load only.
+    if [ -f /etc/fail2ban/jail.d/haic.conf ]; then
+        fail2ban-client reload >/dev/null 2>&1 || true
+    fi
     echo "site $site added (user $user, php $php${cert:+, certificate $cert})"
     echo "root: $SITES_ROOT/$site/public"
 }

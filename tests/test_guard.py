@@ -1,0 +1,52 @@
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SBIN = Path(__file__).resolve().parents[1] / "server" / "sbin"
+
+
+def run(helper, *args, env_name="HAIC_GUARD_DRY_RUN"):
+    env = {**os.environ, env_name: "1"}
+    return subprocess.run([str(SBIN / helper), *args], capture_output=True, text=True, env=env)
+
+
+def test_setup_renders_jails_and_filter():
+    out = run("haic-guard", "setup").stdout
+    filt, jail = out.split("### jail\n", 1)
+    assert "/AXFR/" in filt and "IXFR" not in filt.split("failregex", 1)[1].splitlines()[0]
+    assert "journalmatch = _SYSTEMD_UNIT=named.service" in filt
+    for name in ("nginx-forbidden", "nginx-botsearch", "nginx-bad-request", "haic-named-axfr", "recidive"):
+        assert f"[{name}]" in jail
+    assert "logpath  = /var/log/nginx/*error.log" in jail
+    assert "protocol = tcp" in jail
+    assert jail.count("ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7") == 5
+    assert "named-refused" not in jail
+
+
+def test_dns_options_have_rate_limit():
+    out = run("haic-dns", "secondary-del", "192.0.2.1", env_name="HAIC_DNS_DRY_RUN").stdout
+    assert "rate-limit {" in out
+    assert "responses-per-second 20;" in out
+    assert "exempt-clients { 127.0.0.1; ::1; };" in out
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("unban",),
+        ("unban", "1.2.3.4; id"),
+        ("unban", "999.1.1.1"),
+        ("unban", "example.com"),
+        ("unban", "--all"),
+        ("setup", "x"),
+        ("status", "x"),
+        ("ban", "1.2.3.4"),
+        ("stop",),
+        (),
+    ],
+)
+def test_rejects(args):
+    res = run("haic-guard", *args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
