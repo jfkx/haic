@@ -24,6 +24,9 @@ for operations only – haic is developed elsewhere (public repository
   `helpers_update`.
 - Instance inventory and notes are in `$HAIC_CONFIG` (`inventory.yaml`,
   `notes.md`). Change the inventory only when the user asks.
+- Servers should have pinned SSH host keys (`host_keys` in the inventory,
+  `list_servers` shows it). If a connection fails with a changed host key,
+  stop and tell the user – never "fix" it by changing the pinned key yourself.
 
 ## Notes vs. history
 
@@ -116,6 +119,9 @@ for operations only – haic is developed elsewhere (public repository
    `parse_ini_file(dirname(__DIR__) . '/private/db-<name>.env')` from public/).
 3. `db_delete` dumps first and drops only if the dump succeeded – only after
    explicit confirmation. `db_backup` / `db_backups` for manual dumps.
+4. `db_restore <name> <file>` recreates a database from one of its dumps;
+   the current state is dumped first. Destructive – only after explicit
+   confirmation, and say which backup (time) will be restored.
 - Deleting a site keeps its databases.
 
 ## Architecture in brief

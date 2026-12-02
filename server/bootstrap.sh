@@ -48,3 +48,7 @@ tar -xf "$src/bundle.tar" -C "$work" --no-same-owner sbin/haic-update
 tar -cf - -C "$src" bundle.tar bundle.tar.sig | bash "$work/sbin/haic-update" install
 
 echo "bootstrap: done"
+echo "bootstrap: SSH host keys of this server – pin them in the instance inventory (host_keys):"
+for f in /etc/ssh/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ecdsa_key.pub; do
+    [ -f "$f" ] && echo "  - $(cut -d' ' -f1,2 "$f")"
+done

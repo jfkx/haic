@@ -11,6 +11,7 @@
 #   haic-db backup <name>
 #   haic-db backup-all [<keep-days>]
 #   haic-db backups [<name>]
+#   haic-db restore <name> <backup-file>
 #
 # A database belongs to one site; its user has the same name and all
 # privileges on that database only (user@localhost). The password is
@@ -21,7 +22,9 @@
 # Site and database must therefore be on the same server.
 #
 # del always dumps the database to /var/backups/haic/db first and stops if the
-# dump fails. setup installs a nightly backup timer (backup-all, 14 days).
+# dump fails. restore takes a dump of the same database from that directory,
+# makes a safety dump of the current state first and recreates the database
+# from the backup (privileges stay, they are bound to the name). setup installs a nightly backup timer (backup-all, 14 days).
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -361,10 +364,40 @@ cmd_backups() {
     echo "timer: $(systemctl is-active haic-db-backup.timer 2>/dev/null || echo inactive), next: $(systemctl show -p NextElapseUSecRealtime --value haic-db-backup.timer 2>/dev/null || echo -)"
 }
 
-[ $# -ge 1 ] || die "usage: haic-db setup|list|add|del|password|check|backup|backup-all|backups ..."
+cmd_restore() {
+    [ $# -eq 2 ] || die "usage: haic-db restore <name> <backup-file>"
+    norm_name "$1"
+    local name=$REPLY file=$2
+    [[ $file =~ ^${name}-[0-9]{8}-[0-9]{6}\.sql\.gz$ ]] \
+        || die "backup file must be one of $name's dumps: $name-YYYYmmdd-HHMMSS.sql.gz (see backups)"
+    [ "$dry_run" = 0 ] || die "restore has no dry run"
+    require_db
+    lock
+    require_managed "$name"
+    local path="$BACKUP_DIR/$file"
+    [ -f "$path" ] || fail "no such backup: $path"
+    gzip -t "$path" 2>/dev/null || fail "backup is corrupt: $file"
+    # The dump must not touch any other database.
+    local foreign
+    foreign=$(gzip -dc "$path" | grep -E '^(CREATE DATABASE|USE) ' | grep -vF "\`$name\`" | head -n 1 || true)
+    [ -z "$foreign" ] || fail "backup refers to another database: $foreign"
+
+    local safety
+    safety=$(dump "$name") || fail "safety dump of the current state failed – nothing restored"
+    printf 'DROP DATABASE IF EXISTS `%s`; CREATE DATABASE `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n' \
+        "$name" "$name" | sql
+    if ! gzip -dc "$path" | mariadb; then
+        fail "restore of $file failed – the state before is in $safety (haic-db restore $name $(basename "$safety"))"
+    fi
+    check_login "$name" || echo "warning: login with the stored credentials failed after the restore" >&2
+    echo "database $name restored from $file"
+    echo "state before the restore: $safety"
+}
+
+[ $# -ge 1 ] || die "usage: haic-db setup|list|add|del|password|check|backup|backup-all|backups|restore ..."
 action=$1
 shift
-case "$action" in setup|add|del|password) audit "haic-db $action $*" ;; esac
+case "$action" in setup|add|del|password|restore) audit "haic-db $action $*" ;; esac
 case "$action" in
     setup)      cmd_setup "$@" ;;
     list)       cmd_list "$@" ;;
@@ -375,5 +408,6 @@ case "$action" in
     backup)     cmd_backup "$@" ;;
     backup-all) cmd_backup_all "$@" ;;
     backups)    cmd_backups "$@" ;;
+    restore)    cmd_restore "$@" ;;
     *)          die "action not allowed: $action" ;;
 esac

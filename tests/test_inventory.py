@@ -66,3 +66,22 @@ def test_unknown_server():
     inv = inventory.parse("servers: {a: {host: x}}")
     with pytest.raises(inventory.InventoryError, match="known: a"):
         inv.get("b")
+
+
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF5Bbnmdh8T9d+zKNvTvPLTQcU12WMaQWEB2wsP4FH3Q"
+
+
+def test_host_keys():
+    inv = inventory.parse(f"servers: {{a: {{host: a.example.com, host_keys: ['{KEY} root@a']}}}}")
+    a = inv.get("a")
+    assert a.host_keys == (KEY,)            # comment dropped
+    assert a.summary()["host_key"] == "pinned"
+    single = inventory.parse(f"servers: {{a: {{host: x, host_keys: '{KEY}'}}}}").get("a")
+    assert single.host_keys == (KEY,)
+    assert inventory.parse("servers: {a: {host: x}}").get("a").summary()["host_key"].startswith("not pinned")
+
+
+@pytest.mark.parametrize("key", ["ssh-dss AAAAB3NzaC1kc3MAAACBAL", "ssh-ed25519 short", "ssh-ed25519 AAAA;rm -rf", "garbage"])
+def test_invalid_host_keys(key):
+    with pytest.raises(inventory.InventoryError):
+        inventory.parse(f"servers: {{a: {{host: x, host_keys: ['{key}']}}}}")

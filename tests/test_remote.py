@@ -38,3 +38,31 @@ def test_parse_kv():
         "pkg": {"nginx": "1.26"},
         "svc": {"php8.4-fpm": "active"},
     }
+
+
+def test_pinned_host_keys(tmp_path):
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF5Bbnmdh8T9d+zKNvTvPLTQcU12WMaQWEB2wsP4FH3Q"
+    srv = Server(name="web1", host="web1.example.com", host_keys=(key,))
+    kh = remote.known_hosts_file(srv, base=tmp_path)
+    assert kh.read_text() == f"haic-web1 {key}\n"
+    argv = remote.ssh_argv(srv, ["true"], known_hosts=kh)
+    assert "StrictHostKeyChecking=yes" in argv
+    assert "StrictHostKeyChecking=accept-new" not in argv
+    assert f"UserKnownHostsFile={kh}" in argv
+    assert "HostKeyAlias=haic-web1" in argv
+
+
+def test_unpinned_uses_accept_new():
+    assert remote.known_hosts_file(SRV) is None
+    assert "StrictHostKeyChecking=accept-new" in remote.ssh_argv(SRV, ["true"])
+
+
+def test_control_path_depends_on_pinned_keys(tmp_path):
+    k1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF5Bbnmdh8T9d+zKNvTvPLTQcU12WMaQWEB2wsP4FH3Q"
+    k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINfPB4QKQetI4UueioDKJFVTIHOHyActoZkNc/DKHuK6"
+    def path(keys):
+        argv = remote.ssh_argv(Server(name="web1", host="h", host_keys=keys), ["true"], ctl=tmp_path)
+        return next(a for a in argv if a.startswith("ControlPath="))
+    assert path((k1,)) != path((k2,)) != path(())
+    assert path((k1,)) == path((k1,))
+    assert len(path((k1,))) < 100
