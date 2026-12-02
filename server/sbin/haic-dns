@@ -13,6 +13,7 @@
 #   haic-dns secondary-add <address>
 #   haic-dns secondary-del <address>
 #   haic-dns secondary-status
+#   haic-dns zone-delegation <zone>
 #
 # name: @ (zone apex) or a relative name (www, _dmarc, *.dev)
 # types and values:
@@ -676,7 +677,32 @@ cmd_secondary_status() {
     done
 }
 
-[ $# -ge 1 ] || die "usage: haic-dns setup|zone-list|zone-show|zone-add|zone-del|record-add|record-del|secondary-list|secondary-add|secondary-del|secondary-status ..."
+# Compares the zone's NS records with what public resolvers see (the
+# delegation in the parent zone). key=value output.
+cmd_zone_delegation() {
+    [ $# -eq 1 ] || die "usage: haic-dns zone-delegation <zone>"
+    norm_zone "$1"
+    local zone=$REPLY
+    [ "$dry_run" = 0 ] || die "zone-delegation has no dry run"
+    require_tools
+    require_setup
+    [ -f "$CONFDIR/zones.d/$zone.conf" ] || fail "zone not managed by haic: $zone"
+    local ours r theirs state=yes
+    ours=$(dig +short +norec @127.0.0.1 "$zone" NS | tr 'A-Z' 'a-z' | sort | tr '\n' ' ')
+    echo "zone_ns=${ours% }"
+    for r in 1.1.1.1 8.8.8.8; do
+        theirs=$(dig +short +time=3 +tries=2 @"$r" "$zone" NS 2>/dev/null | tr 'A-Z' 'a-z' | sort | tr '\n' ' ')
+        echo "public_ns.$r=${theirs% }"
+        if [ -z "$theirs" ]; then
+            state=no
+        elif [ "$theirs" != "$ours" ] && [ "$state" != no ]; then
+            state=mismatch
+        fi
+    done
+    echo "delegated=$state"
+}
+
+[ $# -ge 1 ] || die "usage: haic-dns setup|zone-list|zone-show|zone-add|zone-del|record-add|record-del|secondary-list|secondary-add|secondary-del|secondary-status|zone-delegation ..."
 action=$1
 shift
 case "$action" in setup|zone-add|zone-del|record-add|record-del|secondary-add|secondary-del) audit "haic-dns $action $*" ;; esac
@@ -692,5 +718,6 @@ case "$action" in
     secondary-add)    cmd_secondary_change add "$@" ;;
     secondary-del)    cmd_secondary_change del "$@" ;;
     secondary-status) cmd_secondary_status "$@" ;;
+    zone-delegation)  cmd_zone_delegation "$@" ;;
     *)          die "action not allowed: $action" ;;
 esac

@@ -11,11 +11,22 @@
 #
 # No secrets here.
 
+# Instance-wide DNS settings for zones created by haic (account_create):
+# NS records of new zones (the first one goes into the SOA) and the SOA
+# contact. The nameservers must be names outside the zones they serve.
+dns:
+  nameservers: [ns1.example.net, ns2.example.net]
+  contact: hostmaster@example.net
+
 servers:
   web1:
     host: web1.example.com
     user: haic
     roles: [web, php, db, dns-primary, acme]
+    # Public addresses for A/AAAA records of sites (otherwise the host name
+    # is resolved).
+    address: 192.0.2.10
+    address6: 2001:db8::10
     notes: Main hosting server.
     # Pinned SSH host keys (printed at the end of bootstrap, or
     # /etc/ssh/ssh_host_*_key.pub on the server). With host_keys the
