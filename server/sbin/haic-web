@@ -7,9 +7,11 @@
 #   haic-web site-show <site>
 #   haic-web site-add <site> <php-version|none> [--cert <cert-name>]
 #                     [--memory <MB>] [--upload <MB>] [--workers <N>] [<alias>...]
-#   haic-web site-php <site> [memory=<MB>] [upload=<MB>] [workers=<N>]
+#   haic-web site-php <site> [version=<X.Y|none>] [memory=<MB>] [upload=<MB>] [workers=<N>]
 #   haic-web site-tls <site> <cert-name|off>
 #   haic-web site-del <site>
+#   haic-web site-leftovers
+#   haic-web site-purge <site>
 #   haic-web sftp-setup
 #   haic-web sftp-key-list <site>
 #   haic-web sftp-key-add <site> <key-type> <base64> [<comment>]
@@ -26,6 +28,9 @@
 # configuration is rendered from a state file (/var/lib/haic/web/<site>.env);
 # every change is checked with nginx -t / php-fpm -t and rolled back on
 # failure. site-del removes the configuration only – files and the user stay.
+# site-leftovers lists such directories of deleted sites; site-purge archives
+# one (tar.gz in /var/backups/haic/web, verified) and only then removes the
+# directory and the site user.
 #
 # PHP limits per site (defaults 256 MB memory, 64 MB upload, 10 workers):
 # memory = memory_limit, upload = upload_max_filesize (post_max_size and
@@ -641,22 +646,31 @@ cmd_site_tls() {
 }
 
 cmd_site_php() {
-    [ $# -ge 2 ] || die "usage: haic-web site-php <site> [memory=<MB>] [upload=<MB>] [workers=<N>]"
+    [ $# -ge 2 ] || die "usage: haic-web site-php <site> [version=<X.Y|none>] [memory=<MB>] [upload=<MB>] [workers=<N>]"
     norm_site "$1"
-    local site=$REPLY kv key val changes=()
+    local site=$REPLY kv key val changes=() version="" limits=0
     shift
     for kv in "$@"; do
         [[ $kv == *=* ]] || die "expected key=value: $kv"
         key=${kv%%=*}
         val=${kv#*=}
-        check_limit "$key" "$val"
-        changes+=("php_$key=$REPLY")
+        if [ "$key" = version ]; then
+            [[ $val == none || $val =~ $PHP_RE ]] || die "invalid PHP version: $val (e.g. 8.4 or none)"
+            version=$val
+            changes+=("php=$val")
+        else
+            check_limit "$key" "$val"
+            changes+=("php_$key=$REPLY")
+            limits=1
+        fi
     done
     [ "$dry_run" = 0 ] || die "site-php has no dry run"
     require_tools
     lock
     [ -f "$STATE_DIR/$site.env" ] || fail "no such site: $site"
-    [ "$(state_get "$site" php)" != none ] || fail "site $site has no PHP"
+    local target=${version:-$(state_get "$site" php)}
+    [ "$target" != none ] || [ "$limits" = 0 ] || fail "site $site has no PHP – PHP limits need a PHP version"
+    require_php "$target"
     local f="$STATE_DIR/$site.env" old c
     old=$(mktemp)
     cp -p "$f" "$old"
@@ -667,10 +681,59 @@ cmd_site_php() {
     if ! apply_site "$site"; then
         cp -p "$old" "$f"
         rm -f "$old"
-        fail "configuration check failed, PHP limits of $site unchanged"
+        fail "configuration check failed, PHP settings of $site unchanged"
     fi
     rm -f "$old"
-    echo "site $site: memory $(state_get "$site" php_memory)M, upload $(state_get "$site" php_upload)M, workers $(state_get "$site" php_workers)"
+    echo "site $site: PHP $(state_get "$site" php), memory $(state_get "$site" php_memory)M, upload $(state_get "$site" php_upload)M, workers $(state_get "$site" php_workers)"
+}
+
+# Directories in /srv/www without a haic-web site (left after site-del).
+cmd_site_leftovers() {
+    [ $# -eq 0 ] || die "usage: haic-web site-leftovers"
+    [ "$dry_run" = 0 ] || die "site-leftovers has no dry run"
+    local d site user
+    for d in "$SITES_ROOT"/*/; do
+        [ -d "$d" ] || continue
+        site=$(basename "$d")
+        [ ! -e "$STATE_DIR/$site.env" ] || continue
+        user=$(site_user "$site")
+        printf '%s size=%s user=%s\n' "$site" "$(du -sh "$d" 2>/dev/null | cut -f1)" \
+            "$(id "$user" >/dev/null 2>&1 && echo "$user" || echo -)"
+    done
+}
+
+cmd_site_purge() {
+    [ $# -eq 1 ] || die "usage: haic-web site-purge <site>"
+    norm_site "$1"
+    local site=$REPLY
+    [ "$dry_run" = 0 ] || die "site-purge has no dry run"
+    lock
+    [ ! -e "$STATE_DIR/$site.env" ] || fail "site $site still exists – remove it first (site-del)"
+    local dir="$SITES_ROOT/$site" user
+    user=$(site_user "$site")
+    [ -d "$dir" ] && [ ! -L "$dir" ] || fail "no leftover directory $dir"
+    local dbs
+    dbs=$(grep -lx "site=$site" /var/lib/haic/db/*.env 2>/dev/null | xargs -r -n1 basename | sed 's/\.env$//' | tr '\n' ' ' || true)
+    [ -z "$dbs" ] || fail "databases of $site still exist: $dbs– remove them first (haic-db del)"
+    if id "$user" >/dev/null 2>&1 && pgrep -u "$user" >/dev/null 2>&1; then
+        fail "processes of $user are still running"
+    fi
+
+    install -d -m 700 "$BACKUP_DIR"
+    local archive
+    archive="$BACKUP_DIR/$site-files-$(date +%Y%m%d-%H%M%S).tar.gz"
+    tar -czf "$archive.part" -C "$SITES_ROOT" --numeric-owner "$site" || { rm -f "$archive.part"; fail "archiving $dir failed – nothing removed"; }
+    gzip -t "$archive.part" || { rm -f "$archive.part"; fail "archive check failed – nothing removed"; }
+    chmod 600 "$archive.part"
+    mv "$archive.part" "$archive"
+
+    rm -rf --one-file-system -- "$dir"
+    sftp_disable "$user"
+    if id "$user" >/dev/null 2>&1; then
+        userdel "$user" || echo "warning: could not remove user $user" >&2
+    fi
+    rm -f "$LOGROTATE_DIR/haic-site-$site"
+    echo "site $site purged: $dir and user $user removed; files archived in $archive ($(du -h "$archive" | cut -f1))"
 }
 
 cmd_site_del() {
@@ -878,7 +941,7 @@ cmd_sftp_db_tunnel() {
 [ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-php|site-tls|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
 action=$1
 shift
-case "$action" in setup|site-add|site-php|site-tls|site-del|sftp-setup|sftp-key-add|sftp-key-del|sftp-db-tunnel) audit "haic-web $action $*" ;; esac
+case "$action" in setup|site-add|site-php|site-tls|site-del|site-purge|sftp-setup|sftp-key-add|sftp-key-del|sftp-db-tunnel) audit "haic-web $action $*" ;; esac
 case "$action" in
     setup)     cmd_setup "$@" ;;
     site-list) cmd_site_list "$@" ;;
@@ -887,6 +950,8 @@ case "$action" in
     site-php)  cmd_site_php "$@" ;;
     site-tls)  cmd_site_tls "$@" ;;
     site-del)  cmd_site_del "$@" ;;
+    site-leftovers) cmd_site_leftovers "$@" ;;
+    site-purge)     cmd_site_purge "$@" ;;
     sftp-setup)    cmd_sftp_setup "$@" ;;
     sftp-key-list) cmd_sftp_key_list "$@" ;;
     sftp-key-add)  cmd_sftp_key_add "$@" ;;

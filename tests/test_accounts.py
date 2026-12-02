@@ -134,7 +134,7 @@ def test_create_full_account():
     steps = run(accounts.create(srv, topo(database=True), database="example_cz", sftp_key="ssh-ed25519 AAAA key",
                                 db_tunnel=True))
     st = statuses(steps)
-    assert st == {"firewall": "done", "zone": "done", "secondaries": "done", "delegation": "done",
+    assert st == {"firewall": "done", "zone": "done", "secondaries": "ok", "delegation": "ok",
                   "certificate": "done", "site": "done", "database": "done", "sftp": "done", "db_tunnel": "done"}
     assert srv.firewall == {"dns", "http", "https"}
     recs = srv.zones["example.cz"]
@@ -153,7 +153,8 @@ def test_rerun_is_idempotent():
     run(accounts.create(srv, topo(database=True), database="example_cz"))
     srv.calls.clear()
     steps = run(accounts.create(srv, topo(database=True), database="example_cz"))
-    assert all(s.status == "skipped" for s in steps if s.name not in ("secondaries", "delegation")), steps
+    assert {s.status for s in steps} == {"skipped", "ok", "not requested"}, steps
+    assert statuses(steps)["sftp"] == "not requested"
     assert srv.writes() == []
 
 
@@ -231,3 +232,13 @@ def test_resolve_errors(inv, domain, msg):
 def test_resolve_db_requires_db_role():
     with pytest.raises(accounts.AccountError, match="no db role"):
         accounts.resolve(inventory.parse(INV.replace("db, ", "")), "example.cz", php="8.4", database=True)
+
+
+def test_existing_site_with_other_php_version_warns():
+    srv = FakeServer()
+    run(accounts.create(srv, topo()))
+    srv.calls.clear()
+    steps = run(accounts.create(srv, topo(), php="8.3"))
+    site = next(s for s in steps if s.name == "site")
+    assert site.status == "warning" and "runs PHP 8.4, requested 8.3" in site.detail
+    assert srv.writes() == []

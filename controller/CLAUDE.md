@@ -42,6 +42,9 @@ for operations only – haic is developed elsewhere (public repository
   If the domain is not delegated yet, the site runs on HTTP – tell the user
   which NS to set at the registrar and run `account_create` again later;
   it then issues the certificate and switches the site to HTTPS.
+- Step states: `done` (changed), `skipped` (already there), `ok` (check
+  passed), `not requested`, `warning` (e.g. not delegated, or the existing
+  site runs another PHP version – never changed automatically), `failed`.
 - `account_status <domain>` – everything about a domain at once.
 - `account_delete <domain>` – site, databases (dumped first), certificate,
   zone (archived; `keep_zone` keeps it). Show `account_status` first and get
@@ -131,7 +134,12 @@ for operations only – haic is developed elsewhere (public repository
   `/srv/www/<site>/logs` by `/etc/logrotate.d/haic-site-<site>` (weekly, 12
   weeks), created with the site – both readable with `read_file`.
 - `site_delete` stops serving a site (configs backed up, files and user
-  kept) – only after explicit confirmation.
+  kept) – only after explicit confirmation. `site_leftovers` lists such
+  leftovers; `site_purge` archives the files (tar.gz in
+  /var/backups/haic/web) and removes the directory and the user – also only
+  after explicit confirmation.
+- `site_php_limits php_version=…` switches a site to another PHP version
+  (or `none`) – it can break the application, ask first.
 
 ## Databases (role db, same server as the site)
 
