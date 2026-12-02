@@ -18,7 +18,8 @@
 # (8.4) or "none" for a static site.
 #
 # Each site gets its own system user and PHP-FPM pool (open_basedir to its
-# directory), files in /srv/www/<site>/{public,tmp,logs}. nginx and PHP-FPM
+# directory), files in /srv/www/<site>/{public,tmp,logs,private}; private/ is
+# not served by nginx (e.g. database credentials from haic-db). nginx and PHP-FPM
 # configuration is rendered from a state file (/var/lib/haic/web/<site>.env);
 # every change is checked with nginx -t / php-fpm -t and rolled back on
 # failure. site-del removes the configuration only – files and the user stay.
@@ -261,7 +262,7 @@ site_dirs() { # <site> <user>
     chmod 755 "$SITES_ROOT/$1"
     chmod g-s "$SITES_ROOT/$1"
     install -d -o "$2" -g www-data -m 2750 "$SITES_ROOT/$1/public"
-    install -d -o "$2" -g "$2" -m 700 "$SITES_ROOT/$1/tmp" "$SITES_ROOT/$1/logs"
+    install -d -o "$2" -g "$2" -m 700 "$SITES_ROOT/$1/tmp" "$SITES_ROOT/$1/logs" "$SITES_ROOT/$1/private"
 }
 
 state_get() { # <site> <key>
@@ -609,6 +610,9 @@ cmd_site_del() {
     fi
     rm -f "$STATE_DIR/$site.env"
     echo "site $site removed from nginx/PHP-FPM; files in $SITES_ROOT/$site and user $(site_user "$site") kept"
+    local dbs
+    dbs=$(grep -lx "site=$site" /var/lib/haic/db/*.env 2>/dev/null | xargs -r -n1 basename | sed 's/\.env$//' | tr '\n' ' ' || true)
+    [ -z "$dbs" ] || echo "databases of $site are kept too: $dbs(haic-db del to remove them)"
 }
 
 sftp_disable() { # <user>

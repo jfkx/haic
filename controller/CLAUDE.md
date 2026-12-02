@@ -106,6 +106,17 @@ for operations only – haic is developed elsewhere (public repository
 - `site_delete` stops serving a site (configs backed up, files and user
   kept) – only after explicit confirmation.
 
+## Databases (role db, same server as the site)
+
+1. `db_setup` once: localhost only, no anonymous users / test database,
+   nightly dumps (14 days) by a timer on the server.
+2. `db_add <site> <name>` – database + user of the same name. The password
+   is never shown to you or the user in chat: it is in
+   `/srv/www/<site>/private/db-<name>.env` (SFTP, readable by the site's PHP).
+3. `db_delete` dumps first and drops only if the dump succeeded – only after
+   explicit confirmation. `db_backup` / `db_backups` for manual dumps.
+- Deleting a site keeps its databases.
+
 ## Architecture in brief
 
 - Server roles: `web` (nginx), `php` (PHP-FPM), `db` (MariaDB),
