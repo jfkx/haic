@@ -57,6 +57,12 @@ def test_credentials_file_is_plain_key_value():
         ("backups", "a", "b"),
         ("setup", "x"),
         ("drop", "shop"),
+        ("restore", "shop"),
+        ("restore", "shop", "other-20261203-031500.sql.gz"),
+        ("restore", "shop", "../shop-20261203-031500.sql.gz"),
+        ("restore", "shop", "/etc/passwd"),
+        ("restore", "shop", "shop-2026.sql.gz"),
+        ("restore", "shop", "shop-20261203-031500.sql"),
         (),
     ],
 )

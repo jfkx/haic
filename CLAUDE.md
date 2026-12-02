@@ -197,7 +197,9 @@ PR changing server/sbin → user merges into main
      `authorized_keys` of user haic; for a test server also the
      development container's key); bootstrap details are usually in the
      inventory under `bootstrap`.
-3. Check `server_info` / `helpers_status`.
+3. Pin the SSH host keys printed by bootstrap in the inventory (`host_keys`);
+   `list_servers` shows which servers are pinned.
+4. Check `server_info` / `helpers_status`.
 
 ## Conventions
 

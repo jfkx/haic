@@ -15,6 +15,9 @@ ROLES = frozenset({"web", "php", "db", "dns-primary", "dns-secondary", "acme"})
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.:-]+$")
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
+_HOST_KEY_RE = re.compile(
+    r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) [A-Za-z0-9+/]{60,1000}={0,2}$"
+)
 
 
 class InventoryError(ValueError):
@@ -29,6 +32,7 @@ class Server:
     port: int = 22
     roles: tuple[str, ...] = ()
     notes: str = ""
+    host_keys: tuple[str, ...] = ()
     bootstrap: dict = field(default_factory=dict, compare=False)
 
     def has_role(self, role: str) -> bool:
@@ -42,6 +46,7 @@ class Server:
             "port": self.port,
             "roles": list(self.roles),
             "notes": self.notes,
+            "host_key": "pinned" if self.host_keys else "not pinned (accept-new)",
         }
 
 
@@ -87,7 +92,20 @@ def _parse_server(name: str, data: object) -> Server:
     if unknown:
         raise InventoryError(f"server {name!r}: unknown roles {unknown}")
 
-    known_keys = {"host", "user", "port", "roles", "notes", "bootstrap"}
+    host_keys = data.get("host_keys", [])
+    if isinstance(host_keys, str):
+        host_keys = [host_keys]
+    if not isinstance(host_keys, list):
+        raise InventoryError(f"server {name!r}: host_keys must be a list")
+    keys = []
+    for k in host_keys:
+        parts = str(k).split()
+        k = " ".join(parts[:2])          # drop a trailing comment
+        if not _HOST_KEY_RE.match(k):
+            raise InventoryError(f"server {name!r}: invalid host key {str(k)[:40]!r}")
+        keys.append(k)
+
+    known_keys = {"host", "user", "port", "roles", "notes", "host_keys", "bootstrap"}
     extra = sorted(set(data) - known_keys)
     if extra:
         raise InventoryError(f"server {name!r}: unknown keys {extra}")
@@ -99,6 +117,7 @@ def _parse_server(name: str, data: object) -> Server:
         port=port,
         roles=tuple(roles),
         notes=str(data.get("notes", "")).strip(),
+        host_keys=tuple(keys),
         bootstrap=dict(data.get("bootstrap") or {}),
     )
 

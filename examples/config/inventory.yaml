@@ -17,6 +17,12 @@ servers:
     user: haic
     roles: [web, php, db, dns-primary, acme]
     notes: Main hosting server.
+    # Pinned SSH host keys (printed at the end of bootstrap, or
+    # /etc/ssh/ssh_host_*_key.pub on the server). With host_keys the
+    # controller refuses unknown or changed keys; without them it trusts the
+    # first key it sees (accept-new).
+    host_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEexampleEXAMPLEexampleEXAMPLEexample0
     # One-time root access for bootstrap (scripts/bootstrap-server.sh),
     # always run by a human.
     bootstrap:

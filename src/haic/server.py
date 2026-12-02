@@ -22,7 +22,7 @@ Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
 dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup, site_add/tls/delete,
-sftp_setup, sftp_key_add/delete, db_setup/add/delete/password_rotate/backup;
+sftp_setup, sftp_key_add/delete, db_setup/add/delete/password_rotate/backup/restore;
 all others are read-only.
 """
 
@@ -514,6 +514,16 @@ async def db_backups(server: str, name: str | None = None) -> str:
     nightly backup timer."""
     args = ["backups"] + ([name] if name else [])
     return _text(await _helper(server, "haic-db", *args))
+
+
+@write_tool(DESTRUCTIVE)
+async def db_restore(server: str, name: str, backup: str) -> str:
+    """Restore a database from one of its dumps (file name from db_backups,
+    e.g. "shop-20261203-031500.sql.gz"). The current state is dumped first;
+    the database is then recreated from the backup – changes made after the
+    backup are lost (but kept in that safety dump). Only after explicit
+    confirmation."""
+    return _text(await _helper(server, "haic-db", "restore", name, backup, timeout=1800))
 
 
 async def _release() -> release.Release:
