@@ -112,7 +112,8 @@ for operations only – haic is developed elsewhere (public repository
    nightly dumps (14 days) by a timer on the server.
 2. `db_add <site> <name>` – database + user of the same name. The password
    is never shown to you or the user in chat: it is in
-   `/srv/www/<site>/private/db-<name>.env` (SFTP, readable by the site's PHP).
+   `/srv/www/<site>/private/db-<name>.env` (SFTP, readable by the site's PHP:
+   `parse_ini_file(dirname(__DIR__) . '/private/db-<name>.env')` from public/).
 3. `db_delete` dumps first and drops only if the dump succeeded – only after
    explicit confirmation. `db_backup` / `db_backups` for manual dumps.
 - Deleting a site keeps its databases.
