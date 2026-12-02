@@ -98,6 +98,9 @@ for operations only – haic is developed elsewhere (public repository
    certificate that covers all names (HTTP then redirects).
 3. Open ports 80/443 (`firewall_allow http` / `https`) only after a site is
    ready and with the user's confirmation.
+4. PHP limits per site (`site_php_limits`: memory, upload, workers; defaults
+   256 MB / 64 MB / 10). Mind the server's RAM: workers × memory of all
+   sites should not exceed it by far.
 - Content: SFTP per site (`sftp_setup` once, then `sftp_key_add` with the
   user's public key) – key-only, SFTP-only, chrooted to the site, starting in
   `public/`. The user connects as the site user shown by `sftp_key_list`.

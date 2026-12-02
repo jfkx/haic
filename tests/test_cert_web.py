@@ -105,6 +105,24 @@ def test_site_add_renders_logrotate():
     assert "copytruncate" in lr
 
 
+def test_site_add_php_limits():
+    out = ok("haic-web", "site-add", "example.cz", "8.4", "--memory", "512", "--upload", "200",
+             "--workers", "25", "www.example.cz")
+    assert "php_admin_value[memory_limit] = 512M" in out
+    assert "php_admin_value[upload_max_filesize] = 200M" in out
+    assert "php_admin_value[post_max_size] = 208M" in out
+    assert "pm.max_children = 25" in out
+    assert "client_max_body_size 208m;" in out
+    assert "server_name example.cz www.example.cz;" in out
+
+
+def test_site_add_default_limits():
+    out = ok("haic-web", "site-add", "example.cz", "8.4")
+    assert "php_admin_value[memory_limit] = 256M" in out
+    assert "pm.max_children = 10" in out
+    assert "client_max_body_size 72m;" in out
+
+
 def test_site_add_static_has_no_php():
     out = ok("haic-web", "site-add", "static.cz", "none")
     assert "fastcgi" not in out
@@ -145,6 +163,17 @@ def test_wildcard_alias_is_not_globbed(tmp_path):
         ("site-add", "example.cz", "8.4", "a.*.example.cz"),
         ("site-add", "example.cz", "8.4", "example.cz;"),
         ("site-add", "example.cz", "8.4", *[f"a{i}.example.cz" for i in range(21)]),
+        ("site-add", "example.cz", "8.4", "--memory", "16"),
+        ("site-add", "example.cz", "8.4", "--memory", "9999"),
+        ("site-add", "example.cz", "8.4", "--workers", "0"),
+        ("site-add", "example.cz", "8.4", "--upload", "1G"),
+        ("site-add", "example.cz", "8.4", "--upload"),
+        ("site-php", "example.cz"),
+        ("site-php", "example.cz", "memory"),
+        ("site-php", "example.cz", "memory=abc"),
+        ("site-php", "example.cz", "memory=8192"),
+        ("site-php", "example.cz", "timeout=30"),
+        ("site-php", "example.cz", "workers=-1"),
         ("site-tls", "example.cz"),
         ("site-tls", "example.cz", "../x"),
         ("site-del",),
