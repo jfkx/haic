@@ -85,3 +85,27 @@ def test_host_keys():
 def test_invalid_host_keys(key):
     with pytest.raises(inventory.InventoryError):
         inventory.parse(f"servers: {{a: {{host: x, host_keys: ['{key}']}}}}")
+
+
+def test_dns_defaults_and_addresses():
+    inv = inventory.parse("""
+dns: {nameservers: [NS1.Example.net., ns2.example.org], contact: Hostmaster@example.net}
+servers: {a: {host: a.example.net, address: 192.0.2.1, address6: "2001:DB8::1"}}
+""")
+    assert inv.dns.nameservers == ("ns1.example.net", "ns2.example.org")
+    assert inv.dns.contact == "hostmaster@example.net"
+    assert inv.get("a").address == "192.0.2.1" and inv.get("a").address6 == "2001:db8::1"
+
+
+@pytest.mark.parametrize("text", [
+    "dns: {nameservers: [bad_name]}\nservers: {}",
+    "dns: {contact: not-an-email}\nservers: {}",
+    "dns: {ttl: 5}\nservers: {}",
+    "dns: [a]\nservers: {}",
+    "servers: {a: {host: x, address: 999.1.1.1}}",
+    "servers: {a: {host: x, address6: 'nope'}}",
+    "servers: {}\nextra: 1",
+])
+def test_invalid_dns_or_address(text):
+    with pytest.raises(inventory.InventoryError):
+        inventory.parse(text)

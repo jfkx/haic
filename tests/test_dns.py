@@ -164,6 +164,9 @@ def test_options_without_secondaries_have_no_also_notify():
         ("secondary-del", "not-an-ip"),
         ("secondary-list", "x"),
         ("secondary-status", "x"),
+        ("zone-delegation",),
+        ("zone-delegation", "../x"),
+        ("zone-delegation", "example.cz", "x"),
     ],
 )
 def test_secondary_rejects(args):

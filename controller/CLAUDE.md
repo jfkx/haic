@@ -28,6 +28,27 @@ for operations only – haic is developed elsewhere (public repository
   `list_servers` shows it). If a connection fails with a changed host key,
   stop and tell the user – never "fix" it by changing the pinned key yourself.
 
+## Hosting accounts (the usual way to set up a domain)
+
+- `account_plan <domain>` – show the user what will happen (servers,
+  nameservers, steps); then `account_create` with their OK. Options: `php`
+  ("8.4" or "none"), `database` (name or "auto"), `sftp_key` (public key
+  line), `db_tunnel`.
+- Steps: firewall → zone (instance nameservers from the inventory, @/www →
+  web server) → secondaries in sync → delegation check → certificate
+  (domain + *.domain, production) → site (HTTPS if the certificate exists)
+  → database → SFTP → tunnel.
+- **Resumable:** finished steps are skipped, nothing is deleted on failure.
+  If the domain is not delegated yet, the site runs on HTTP – tell the user
+  which NS to set at the registrar and run `account_create` again later;
+  it then issues the certificate and switches the site to HTTPS.
+- `account_status <domain>` – everything about a domain at once.
+- `account_delete <domain>` – site, databases (dumped first), certificate,
+  zone (archived; `keep_zone` keeps it). Show `account_status` first and get
+  explicit confirmation.
+- The single tools (dns_*, cert_*, site_*, db_*) stay for changes inside
+  an account.
+
 ## Notes vs. history
 
 - **`notes.md` = the current state**, short and curated: what runs where,

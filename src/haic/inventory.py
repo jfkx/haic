@@ -15,6 +15,10 @@ ROLES = frozenset({"web", "php", "db", "dns-primary", "dns-secondary", "acme"})
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.:-]+$")
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
+_IPV4_RE = re.compile(r"^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$")
+_IPV6_RE = re.compile(r"^[0-9a-fA-F:]*:[0-9a-fA-F:]*$")
+_FQDN_RE = re.compile(r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+_EMAIL_RE = re.compile(r"^[a-z0-9_+.-]+@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 _HOST_KEY_RE = re.compile(
     r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) [A-Za-z0-9+/]{60,1000}={0,2}$"
 )
@@ -32,6 +36,8 @@ class Server:
     port: int = 22
     roles: tuple[str, ...] = ()
     notes: str = ""
+    address: str = ""
+    address6: str = ""
     host_keys: tuple[str, ...] = ()
     bootstrap: dict = field(default_factory=dict, compare=False)
 
@@ -47,12 +53,22 @@ class Server:
             "roles": list(self.roles),
             "notes": self.notes,
             "host_key": "pinned" if self.host_keys else "not pinned (accept-new)",
+            "address": self.address,
+            "address6": self.address6,
         }
+
+
+@dataclass(frozen=True)
+class DnsDefaults:
+    """Instance-wide DNS settings used when haic creates zones."""
+    nameservers: tuple[str, ...] = ()
+    contact: str = ""
 
 
 @dataclass(frozen=True)
 class Inventory:
     servers: dict[str, Server]
+    dns: DnsDefaults = field(default_factory=DnsDefaults)
 
     def get(self, name: str) -> Server:
         try:
@@ -105,7 +121,14 @@ def _parse_server(name: str, data: object) -> Server:
             raise InventoryError(f"server {name!r}: invalid host key {str(k)[:40]!r}")
         keys.append(k)
 
-    known_keys = {"host", "user", "port", "roles", "notes", "host_keys", "bootstrap"}
+    address = str(data.get("address", "") or "")
+    if address and not _IPV4_RE.match(address):
+        raise InventoryError(f"server {name!r}: invalid IPv4 address {address!r}")
+    address6 = str(data.get("address6", "") or "").lower()
+    if address6 and not _IPV6_RE.match(address6):
+        raise InventoryError(f"server {name!r}: invalid IPv6 address {address6!r}")
+
+    known_keys = {"host", "user", "port", "roles", "notes", "address", "address6", "host_keys", "bootstrap"}
     extra = sorted(set(data) - known_keys)
     if extra:
         raise InventoryError(f"server {name!r}: unknown keys {extra}")
@@ -117,6 +140,8 @@ def _parse_server(name: str, data: object) -> Server:
         port=port,
         roles=tuple(roles),
         notes=str(data.get("notes", "")).strip(),
+        address=address,
+        address6=address6,
         host_keys=tuple(keys),
         bootstrap=dict(data.get("bootstrap") or {}),
     )
@@ -130,7 +155,29 @@ def parse(text: str) -> Inventory:
         str(name): _parse_server(str(name), sdata)
         for name, sdata in (data.get("servers") or {}).items()
     }
-    return Inventory(servers=servers)
+    extra = sorted(set(data) - {"servers", "dns"})
+    if extra:
+        raise InventoryError(f"unknown top-level keys {extra}")
+    return Inventory(servers=servers, dns=_parse_dns(data.get("dns") or {}))
+
+
+def _parse_dns(data: object) -> DnsDefaults:
+    if not isinstance(data, dict):
+        raise InventoryError("dns: expected mapping")
+    extra = sorted(set(data) - {"nameservers", "contact"})
+    if extra:
+        raise InventoryError(f"dns: unknown keys {extra}")
+    ns = data.get("nameservers", [])
+    if not isinstance(ns, list) or not all(isinstance(n, str) for n in ns):
+        raise InventoryError("dns.nameservers must be a list of host names")
+    ns = [n.lower().rstrip(".") for n in ns]
+    for n in ns:
+        if not _FQDN_RE.match(n):
+            raise InventoryError(f"dns.nameservers: invalid host name {n!r}")
+    contact = str(data.get("contact", "")).lower()
+    if contact and not _EMAIL_RE.match(contact):
+        raise InventoryError(f"dns.contact: invalid e-mail {contact!r}")
+    return DnsDefaults(nameservers=tuple(ns), contact=contact)
 
 
 def load(path: str | Path | None = None) -> Inventory:

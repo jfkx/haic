@@ -14,7 +14,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from . import audit, config, inventory, release, remote
+from . import accounts, audit, config, inventory, release, remote
 
 BASE_INSTRUCTIONS = """\
 Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on Debian 13.
@@ -24,7 +24,7 @@ Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_ad
 dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
 site_add/tls/delete/php_limits,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
-guard_setup/unban;
+guard_setup/unban, account_create/delete;
 all others are read-only.
 """
 
@@ -591,6 +591,82 @@ async def site_db_tunnel(server: str, site: str, enabled: bool) -> str:
     private/db-<name>.env. After a helpers update, run sftp_setup once so sshd
     gets the tunnel block."""
     return _text(await _helper(server, "haic-web", "sftp-db-tunnel", site, "on" if enabled else "off"))
+
+
+# ------------------------------------------------------------- accounts
+
+async def _account_call(server: inventory.Server, helper: str, *args: str, timeout: float = 60) -> remote.Result:
+    try:
+        return await remote.helper(server, helper, *args, timeout=timeout)
+    except remote.RemoteError as e:
+        return remote.Result(rc=255, stdout="", stderr=str(e))
+
+
+def _account_topology(domain: str, php: str, database: str | None, server: str | None) -> accounts.Topology:
+    try:
+        return accounts.resolve(inventory.load(), domain, php=php, database=bool(database), server=server)
+    except (accounts.AccountError, inventory.InventoryError) as e:
+        raise ToolError(str(e)) from None
+
+
+def _account_db(domain: str, database: str | None) -> str | None:
+    if database == "auto":
+        return accounts.db_name_for(accounts.norm_domain(domain))
+    return database or None
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def account_plan(
+    domain: str, php: str = "8.4", database: str | None = None, sftp_key: str | None = None,
+    db_tunnel: bool = False, server: str | None = None,
+) -> dict:
+    """What account_create would do for a domain – servers, nameservers,
+    addresses and each step as skipped (already done) or planned. Changes
+    nothing. Show it to the user before account_create."""
+    db = _account_db(domain, database)
+    topo = _account_topology(domain, php, db, server)
+    steps = await accounts.create(_account_call, topo, php=php, database=db, sftp_key=sftp_key,
+                                  db_tunnel=db_tunnel, execute=False)
+    return {"servers": topo.describe(), "database": db, "steps": accounts.as_dicts(steps)}
+
+
+@write_tool(WRITE)
+async def account_create(
+    domain: str, php: str = "8.4", database: str | None = None, sftp_key: str | None = None,
+    db_tunnel: bool = False, server: str | None = None, staging: bool = False,
+) -> dict:
+    """Create or complete a hosting account in one go: firewall (dns/http/https),
+    DNS zone (instance nameservers, @/www → web server), wait for secondaries,
+    check delegation, Let's Encrypt certificate for domain + *.domain (only if
+    delegated), site with HTTPS (HTTP until the certificate exists), optional
+    database (name, or "auto" = derived from the domain), SFTP key (public key
+    line) and database tunnel. Resumable: finished steps are skipped, nothing
+    is deleted on failure – run it again after fixing the cause or after the
+    domain is delegated. Run account_plan first and get the user's OK."""
+    db = _account_db(domain, database)
+    topo = _account_topology(domain, php, db, server)
+    steps = await accounts.create(_account_call, topo, php=php, database=db, sftp_key=sftp_key,
+                                  db_tunnel=db_tunnel, staging=staging, execute=True)
+    return {"servers": topo.describe(), "database": db, "steps": accounts.as_dicts(steps)}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def account_status(domain: str, server: str | None = None) -> dict:
+    """State of an account: zone, delegation, secondaries, certificate (expiry),
+    site, databases, SFTP keys."""
+    topo = _account_topology(domain, "none", None, server)
+    return await accounts.status(_account_call, topo)
+
+
+@write_tool(DESTRUCTIVE)
+async def account_delete(domain: str, keep_zone: bool = False, server: str | None = None) -> dict:
+    """Remove an account: site (stops serving; files and user stay on disk),
+    its databases (each dumped first), certificate, DNS zone (archived; kept
+    with keep_zone=True). Show account_status first and get explicit
+    confirmation."""
+    topo = _account_topology(domain, "none", None, server)
+    steps = await accounts.delete(_account_call, topo, keep_zone=keep_zone)
+    return {"servers": topo.describe(), "steps": accounts.as_dicts(steps)}
 
 
 async def _release() -> release.Release:

@@ -7,6 +7,7 @@
 #   haic-cert issue <cert-name> <staging|production> <domain>...
 #   haic-cert renew-test [<cert-name>]
 #   haic-cert delete <cert-name>
+#   haic-cert show <cert-name>          (key=value; exists=no if missing)
 #
 # domain: a zone apex or its wildcard (example.cz, *.example.cz) of a zone
 # managed by haic-dns on this server – the haic-acme TSIG key may only write
@@ -207,7 +208,35 @@ cmd_delete() {
     certbot delete --non-interactive --cert-name "$name" 2>&1
 }
 
-[ $# -ge 1 ] || die "usage: haic-cert setup|list|issue|renew-test|delete ..."
+cmd_show() {
+    [ $# -eq 1 ] || die "usage: haic-cert show <cert-name>"
+    local name
+    name=$(lower "$1")
+    valid_cert_name "$name" || die "invalid certificate name: $name"
+    [ "$dry_run" = 0 ] || die "show has no dry run"
+    local pem="/etc/letsencrypt/live/$name/cert.pem"
+    if [ ! -f "$pem" ]; then
+        echo "exists=no"
+        return 0
+    fi
+    local end issuer sans days
+    end=$(openssl x509 -in "$pem" -noout -enddate | cut -d= -f2)
+    issuer=$(openssl x509 -in "$pem" -noout -issuer | sed 's/^issuer=//')
+    sans=$(openssl x509 -in "$pem" -noout -ext subjectAltName 2>/dev/null \
+        | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | sort | tr '\n' ' ')
+    days=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+    echo "exists=yes"
+    echo "domains=${sans% }"
+    echo "not_after=$(date -u -d "$end" +%Y-%m-%dT%H:%M:%SZ)"
+    echo "days_left=$days"
+    case "$issuer" in
+        *STAGING*|*"(STAGING)"*|*Fake*|*Counterfeit*|*Pretend*) echo "staging=yes" ;;
+        *) echo "staging=no" ;;
+    esac
+    echo "issuer=$issuer"
+}
+
+[ $# -ge 1 ] || die "usage: haic-cert setup|list|issue|renew-test|delete|show ..."
 action=$1
 shift
 case "$action" in setup|issue|delete) audit "haic-cert $action $*" ;; esac
@@ -217,5 +246,6 @@ case "$action" in
     issue)      cmd_issue "$@" ;;
     renew-test) cmd_renew_test "$@" ;;
     delete)     cmd_delete "$@" ;;
+    show)       cmd_show "$@" ;;
     *)          die "action not allowed: $action" ;;
 esac

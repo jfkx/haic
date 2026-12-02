@@ -125,8 +125,8 @@ with roles from the inventory, never with a hard-coded hostname.
    catalog zones, MariaDB (`haic-db`) done.
    Hardening: pinned host keys, DB restore, per-site PHP limits, fail2ban
    (`haic-guard`) + RRL, DB access via SSH tunnel.
-3. Composite operations (hosting account: vhost + FPM pool + DB + DNS +
-   certificate), audit log.
+3. **Phase 3 (done):** hosting accounts in one step (`src/haic/accounts.py`,
+   tools `account_plan/create/status/delete`), audit log.
 
 ## Repository layout
 
@@ -143,6 +143,7 @@ src/haic/remote.py          running helpers over ssh (+ key=value parsing)
 src/haic/release.py         signed helper bundle (helpers-release, cache in ~/.cache/haic)
 src/haic/server.py          MCP server – tools (entry point `haic-mcp`)
 src/haic/audit.py           audit log of write tools (JSON lines, rotated)
+src/haic/accounts.py        hosting accounts: composite, resumable flow over the helpers
 server/sbin/haic-*          server helper scripts, run as root via sudo
 server/sbin/haic-update     installs a signed helper bundle (no root needed)
 server/bootstrap.sh         one-time server preparation (root)
