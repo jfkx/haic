@@ -25,6 +25,13 @@ def test_add_dry_run():
     assert "WITH GRANT OPTION" not in out
 
 
+def test_credentials_file_is_plain_key_value():
+    # PHP's parse_ini_file() rejects "#" comments (found on the POC server).
+    out = run("add", "example.cz", "shop").stdout
+    creds = out.split("-- credentials: /srv/www/example.cz/private/db-shop.env\n", 1)[1].splitlines()
+    assert creds == ["DB_HOST=localhost", "DB_NAME=shop", "DB_USER=shop", "DB_PASSWORD=<generated>"]
+
+
 @pytest.mark.parametrize(
     "args",
     [

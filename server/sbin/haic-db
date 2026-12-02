@@ -16,8 +16,9 @@
 # privileges on that database only (user@localhost). The password is
 # generated on the server and never printed: it is written for the site to
 # /srv/www/<site>/private/db-<name>.env (0600, site user) – outside public/,
-# reachable over SFTP and readable by the site's PHP. Site and database must
-# therefore be on the same server.
+# reachable over SFTP and readable by the site's PHP, e.g.
+#   $db = parse_ini_file(dirname(__DIR__) . '/private/db-<name>.env');
+# Site and database must therefore be on the same server.
 #
 # del always dumps the database to /var/backups/haic/db first and stops if the
 # dump fails. setup installs a nightly backup timer (backup-all, 14 days).
@@ -100,6 +101,13 @@ site_user() { sed -n 's/^user=//p' "$WEB_STATE/$1.env"; }
 
 creds_file() { printf '%s/%s/private/db-%s.env' "$SITES_ROOT" "$1" "$2"; }
 
+# Plain KEY=VALUE lines without comments: readable by PHP's parse_ini_file()
+# (which rejects "#" comments since PHP 7), dotenv libraries, `source` in a
+# shell and docker --env-file alike.
+render_creds() { # <name> <password>
+    printf '%s\n' "DB_HOST=localhost" "DB_NAME=$1" "DB_USER=$1" "DB_PASSWORD=$2"
+}
+
 write_creds() { # <site> <name> <password>
     local site=$1 name=$2 pw=$3 user file tmp
     user=$(site_user "$site")
@@ -107,12 +115,7 @@ write_creds() { # <site> <name> <password>
     file=$(creds_file "$site" "$name")
     tmp=$(mktemp)
     chmod 600 "$tmp"
-    printf '%s\n' \
-        "# Managed by haic-db – MariaDB credentials of database $name (site $site)." \
-        "DB_HOST=localhost" \
-        "DB_NAME=$name" \
-        "DB_USER=$name" \
-        "DB_PASSWORD=$pw" > "$tmp"
+    render_creds "$name" "$pw" > "$tmp"
     install -o "$user" -g "$user" -m 600 "$tmp" "$file"
     rm -f "$tmp"
 }
@@ -237,6 +240,8 @@ cmd_add() {
     if [ "$dry_run" = 1 ]; then
         render_add_sql "$name" '<generated>'
         echo "-- credentials: $(creds_file "$site" "$name")"
+        render_creds "$name" '<generated>'
+
         return 0
     fi
     require_db
