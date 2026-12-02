@@ -212,6 +212,18 @@ def test_sftp_setup_dropin():
     assert out.rstrip().endswith("Match all")
 
 
+def test_sftp_dropin_tunnel_block_comes_first():
+    out = ok("haic-web", "sftp-setup")
+    tunnel = out.index("Match Group haic-dbtunnel")
+    sftp = out.index("Match Group haic-sftp")
+    assert tunnel < sftp            # sshd uses the first value per keyword
+    block = out[tunnel:sftp]
+    assert "AllowTcpForwarding local" in block
+    assert "PermitOpen 127.0.0.1:3306 localhost:3306" in block
+    assert "PermitListen none" in block
+    assert "AllowTcpForwarding no" in out[sftp:]
+
+
 def test_sftp_key_add_dry_run():
     out = ok("haic-web", "sftp-key-add", "example.cz", "ssh-ed25519", ED25519, "dev@laptop")
     lines = out.splitlines()
@@ -235,6 +247,10 @@ def test_sftp_key_add_dry_run():
         ("sftp-key-del", "example.cz"),
         ("sftp-key-list",),
         ("sftp-setup", "x"),
+        ("sftp-db-tunnel", "example.cz"),
+        ("sftp-db-tunnel", "example.cz", "yes"),
+        ("sftp-db-tunnel", "../x", "on"),
+        ("sftp-db-tunnel", "example.cz", "on", "x"),
     ],
 )
 def test_sftp_rejects(args):

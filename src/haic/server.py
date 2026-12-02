@@ -23,7 +23,7 @@ Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
 dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
 site_add/tls/delete/php_limits,
-sftp_setup, sftp_key_add/delete, db_setup/add/delete/password_rotate/backup/restore,
+sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban;
 all others are read-only.
 """
@@ -580,6 +580,17 @@ async def guard_status(server: str) -> str:
 async def guard_unban(server: str, ip: str) -> str:
     """Lift a fail2ban ban of an IP address in all jails."""
     return _text(await _helper(server, "haic-guard", "unban", ip))
+
+
+@write_tool(WRITE)
+async def site_db_tunnel(server: str, site: str, enabled: bool) -> str:
+    """Allow (enabled=True) or forbid the site user an SSH tunnel to the local
+    MariaDB (127.0.0.1:3306 only – no other forwarding). Requires SFTP with a
+    key for the site. The user then connects e.g. with DBeaver/HeidiSQL "via
+    SSH" (SFTP key) to 127.0.0.1:3306 with the credentials from
+    private/db-<name>.env. After a helpers update, run sftp_setup once so sshd
+    gets the tunnel block."""
+    return _text(await _helper(server, "haic-web", "sftp-db-tunnel", site, "on" if enabled else "off"))
 
 
 async def _release() -> release.Release:

@@ -126,6 +126,13 @@ for operations only – haic is developed elsewhere (public repository
    the current state is dumped first. Destructive – only after explicit
    confirmation, and say which backup (time) will be restored.
 - Deleting a site keeps its databases.
+- People reach a database through an SSH tunnel with the site's SFTP key
+  (`site_db_tunnel <site> enabled=true`; only 127.0.0.1:3306 can be
+  forwarded). In DBeaver/HeidiSQL: SSH tab = server, port 22, site user,
+  private key; connection = 127.0.0.1:3306 with the credentials from
+  `private/db-<name>.env`. CLI: `ssh -N -L 3307:127.0.0.1:3306
+  <site-user>@<server>`, then `mariadb -h 127.0.0.1 -P 3307 -u <name> -p`.
+  MariaDB is never opened to the internet.
 
 ## Protection (fail2ban, rate limiting)
 
