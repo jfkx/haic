@@ -22,7 +22,8 @@ Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
 dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup, site_add/tls/delete,
-sftp_setup, sftp_key_add/delete; all others are read-only.
+sftp_setup, sftp_key_add/delete, db_setup/add/delete/password_rotate/backup;
+all others are read-only.
 """
 
 
@@ -454,6 +455,65 @@ async def dns_secondary_status(server: str) -> str:
     """Compare the SOA serial of the catalog zone and every zone on the primary
     with each registered secondary: ok / behind / missing."""
     return _text(await _helper(server, "haic-dns", "secondary-status", timeout=120))
+
+
+@write_tool(WRITE)
+async def db_setup(server: str) -> str:
+    """One-time (idempotent) MariaDB setup on a db server: checks it listens on
+    localhost only, removes anonymous users and the test database, installs
+    the nightly backup timer (haic-db-backup.timer, dumps kept 14 days)."""
+    return _text(await _helper(server, "haic-db", "setup"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def db_list(server: str) -> str:
+    """Databases with their site, size in MB and whether haic manages them."""
+    return _text(await _helper(server, "haic-db", "list"))
+
+
+@write_tool(WRITE)
+async def db_add(server: str, site: str, name: str) -> str:
+    """Create a database for a site (same server as the site): database and
+    user <name>@localhost with all privileges on it, utf8mb4. The password is
+    generated on the server and never shown – it is written to
+    /srv/www/<site>/private/db-<name>.env (site user only; reachable over SFTP,
+    readable by the site's PHP). name: a-z, 0-9, _ (2–32, starts with a letter)."""
+    return _text(await _helper(server, "haic-db", "add", site, name, timeout=120))
+
+
+@write_tool(DESTRUCTIVE)
+async def db_delete(server: str, name: str) -> str:
+    """Drop a database and its user. A dump is made to /var/backups/haic/db
+    first; if it fails, nothing is dropped. The credentials file is removed."""
+    return _text(await _helper(server, "haic-db", "del", name, timeout=900))
+
+
+@write_tool(WRITE)
+async def db_password_rotate(server: str, name: str) -> str:
+    """New password for a database user; the credentials file in the site's
+    private/ directory is rewritten (the application config must be updated –
+    ideally it reads that file)."""
+    return _text(await _helper(server, "haic-db", "password", name))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def db_check(server: str, name: str) -> str:
+    """Check that the database user can log in with the stored credentials."""
+    return _text(await _helper(server, "haic-db", "check", name))
+
+
+@write_tool(WRITE)
+async def db_backup(server: str, name: str) -> str:
+    """Dump a database now (gzip, /var/backups/haic/db, root only)."""
+    return _text(await _helper(server, "haic-db", "backup", name, timeout=900))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def db_backups(server: str, name: str | None = None) -> str:
+    """Existing database dumps (all or of one database) and the state of the
+    nightly backup timer."""
+    args = ["backups"] + ([name] if name else [])
+    return _text(await _helper(server, "haic-db", *args))
 
 
 async def _release() -> release.Release:

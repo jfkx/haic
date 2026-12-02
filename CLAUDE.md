@@ -122,7 +122,7 @@ with roles from the inventory, never with a hard-coded hostname.
 2. **Phase 2 (in progress):** write operations with backup, check and
    rollback – firewall, packages, DNS (`haic-dns`), certificates
    (`haic-cert`), websites incl. SFTP (`haic-web`), secondary DNS via
-   catalog zones done; MariaDB to do.
+   catalog zones, MariaDB (`haic-db`) done.
 3. Composite operations (hosting account: vhost + FPM pool + DB + DNS +
    certificate), audit log.
 
