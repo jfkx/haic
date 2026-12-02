@@ -9,6 +9,7 @@
 #   letsencrypt        /var/log/letsencrypt/letsencrypt.log
 #   site-php:<site>    PHP error log of a haic-web site (/srv/www/<site>/logs)
 #   haic               audit trail of the haic helpers on this server (journal tag haic)
+#   fail2ban           /var/log/fail2ban.log (bans and unbans)
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -51,6 +52,9 @@ case "$src" in
         ;;
     haic)
         journalctl -t haic -n "$n" --no-pager -o short-iso
+        ;;
+    fail2ban)
+        tail_file /var/log fail2ban.log
         ;;
     site-php:*)
         site=${src#site-php:}

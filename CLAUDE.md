@@ -123,6 +123,8 @@ with roles from the inventory, never with a hard-coded hostname.
    rollback – firewall, packages, DNS (`haic-dns`), certificates
    (`haic-cert`), websites incl. SFTP (`haic-web`), secondary DNS via
    catalog zones, MariaDB (`haic-db`) done.
+   Hardening: pinned host keys, DB restore, per-site PHP limits, fail2ban
+   (`haic-guard`) + RRL, DB access via SSH tunnel.
 3. Composite operations (hosting account: vhost + FPM pool + DB + DNS +
    certificate), audit log.
 

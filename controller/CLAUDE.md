@@ -127,6 +127,17 @@ for operations only – haic is developed elsewhere (public repository
    confirmation, and say which backup (time) will be restored.
 - Deleting a site keeps its databases.
 
+## Protection (fail2ban, rate limiting)
+
+- `guard_setup` once per server (again after installing nginx or bind):
+  jails for scanners on the sites (`nginx-forbidden`, `nginx-botsearch`,
+  `nginx-bad-request`), refused zone transfers (`haic-named-axfr`) and
+  repeat offenders (`recidive`). `guard_status` shows bans, `tail_log
+  fail2ban` the details, `guard_unban` lifts a ban (e.g. a customer who
+  locked himself out via SSH/SFTP).
+- DNS abuse is limited by response rate limiting in bind (`dns_setup`
+  installs it), not by bans – UDP sources can be forged.
+
 ## Architecture in brief
 
 - Server roles: `web` (nginx), `php` (PHP-FPM), `db` (MariaDB),
