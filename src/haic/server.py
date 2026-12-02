@@ -21,7 +21,8 @@ Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on De
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
-dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup, site_add/tls/delete,
+dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
+site_add/tls/delete/php_limits,
 sftp_setup, sftp_key_add/delete, db_setup/add/delete/password_rotate/backup/restore;
 all others are read-only.
 """
@@ -365,17 +366,29 @@ async def site_show(server: str, site: str) -> str:
 
 @write_tool(WRITE)
 async def site_add(
-    server: str, site: str, php: str, aliases: list[str] | None = None, cert: str | None = None
+    server: str,
+    site: str,
+    php: str,
+    aliases: list[str] | None = None,
+    cert: str | None = None,
+    memory_mb: int | None = None,
+    upload_mb: int | None = None,
+    workers: int | None = None,
 ) -> str:
     """Create a site: own system user and PHP-FPM pool (open_basedir),
     /srv/www/<site>/{public,tmp,logs}, nginx vhost; checked with nginx -t /
     php-fpm -t and rolled back on failure. php: installed version ("8.4") or
     "none" for a static site. aliases: further hostnames (www.example.cz,
     *.example.cz). cert: certificate name (must cover all names) to enable
-    HTTPS with a redirect from HTTP; can be added later with site_tls."""
+    HTTPS with a redirect from HTTP; can be added later with site_tls.
+    PHP limits (default 256 MB memory, 64 MB upload, 10 workers) can be set
+    here or later with site_php_limits."""
     args = ["site-add", site, php]
     if cert:
         args += ["--cert", cert]
+    for flag, value in (("--memory", memory_mb), ("--upload", upload_mb), ("--workers", workers)):
+        if value is not None:
+            args += [flag, str(value)]
     args += aliases or []
     return _text(await _helper(server, "haic-web", *args))
 
@@ -524,6 +537,24 @@ async def db_restore(server: str, name: str, backup: str) -> str:
     backup are lost (but kept in that safety dump). Only after explicit
     confirmation."""
     return _text(await _helper(server, "haic-db", "restore", name, backup, timeout=1800))
+
+
+@write_tool(WRITE)
+async def site_php_limits(
+    server: str, site: str, memory_mb: int | None = None, upload_mb: int | None = None,
+    workers: int | None = None,
+) -> str:
+    """Change PHP limits of a site: memory_mb (memory_limit, 32–4096),
+    upload_mb (max upload, 1–4096; POST body and nginx limit get 8 MB more),
+    workers (max PHP processes of the site's pool, 1–200). Checked with
+    nginx -t / php-fpm -t and rolled back on failure; the pool is reloaded."""
+    args = ["site-php", site]
+    for key, value in (("memory", memory_mb), ("upload", upload_mb), ("workers", workers)):
+        if value is not None:
+            args.append(f"{key}={value}")
+    if len(args) == 2:
+        raise ToolError("give at least one of memory_mb, upload_mb, workers")
+    return _text(await _helper(server, "haic-web", *args))
 
 
 async def _release() -> release.Release:

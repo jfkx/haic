@@ -5,7 +5,9 @@
 #   haic-web setup
 #   haic-web site-list
 #   haic-web site-show <site>
-#   haic-web site-add <site> <php-version|none> [--cert <cert-name>] [<alias>...]
+#   haic-web site-add <site> <php-version|none> [--cert <cert-name>]
+#                     [--memory <MB>] [--upload <MB>] [--workers <N>] [<alias>...]
+#   haic-web site-php <site> [memory=<MB>] [upload=<MB>] [workers=<N>]
 #   haic-web site-tls <site> <cert-name|off>
 #   haic-web site-del <site>
 #   haic-web sftp-setup
@@ -23,6 +25,11 @@
 # configuration is rendered from a state file (/var/lib/haic/web/<site>.env);
 # every change is checked with nginx -t / php-fpm -t and rolled back on
 # failure. site-del removes the configuration only – files and the user stay.
+#
+# PHP limits per site (defaults 256 MB memory, 64 MB upload, 10 workers):
+# memory = memory_limit, upload = upload_max_filesize (post_max_size and
+# nginx client_max_body_size get 8 MB more for form fields), workers =
+# pm.max_children of the site's pool.
 #
 # SFTP: site users may log in with SSH keys only, SFTP only, chrooted to
 # /srv/www/<site> (root-owned) and starting in public/. Keys live in a
@@ -66,6 +73,23 @@ KEY_TYPE_RE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@
 KEY_B64_RE='^[A-Za-z0-9+/]{60,2000}={0,2}$'
 KEY_COMMENT_RE='^[A-Za-z0-9@._+-]{1,64}$'
 FINGERPRINT_RE='^SHA256:[A-Za-z0-9+/]{43}$'
+DEFAULT_MEMORY=256
+DEFAULT_UPLOAD=64
+DEFAULT_WORKERS=10
+
+# <name> <value> – sets REPLY or dies
+check_limit() {
+    local min max
+    case "$1" in
+        memory)  min=32; max=4096 ;;
+        upload)  min=1;  max=4096 ;;
+        workers) min=1;  max=200 ;;
+        *) die "unknown limit: $1 (memory, upload, workers)" ;;
+    esac
+    [[ $2 =~ ^[0-9]{1,4}$ ]] && [ "$2" -ge "$min" ] && [ "$2" -le "$max" ] \
+        || die "$1 must be $min..$max"
+    REPLY=$2
+}
 
 lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
 
@@ -94,8 +118,8 @@ site_user() { printf 'w%s' "$(printf '%s' "$1" | sha1sum | cut -c1-8)"; }
 
 # ------------------------------------------------------------- rendering
 
-render_pool() { # <site> <user> <php>
-    local site=$1 user=$2 dir="$SITES_ROOT/$1"
+render_pool() { # <site> <user> <php> <memory MB> <upload MB> <workers>
+    local site=$1 user=$2 dir="$SITES_ROOT/$1" memory=$4 upload=$5 workers=$6
     cat <<EOF
 ; Managed by haic-web – do not edit by hand.
 [$site]
@@ -107,7 +131,7 @@ listen.group = www-data
 listen.mode = 0660
 
 pm = ondemand
-pm.max_children = 10
+pm.max_children = $workers
 pm.process_idle_timeout = 30s
 pm.max_requests = 500
 
@@ -118,9 +142,9 @@ php_admin_value[session.save_path] = $dir/tmp
 php_admin_value[sys_temp_dir] = $dir/tmp
 php_admin_value[error_log] = $dir/logs/php-error.log
 php_admin_flag[log_errors] = on
-php_admin_value[memory_limit] = 256M
-php_admin_value[upload_max_filesize] = 64M
-php_admin_value[post_max_size] = 64M
+php_admin_value[memory_limit] = ${memory}M
+php_admin_value[upload_max_filesize] = ${upload}M
+php_admin_value[post_max_size] = $((upload + 8))M
 EOF
 }
 
@@ -157,8 +181,8 @@ EOF
 EOF
 }
 
-render_vhost() { # <site> <php> <cert|-> <names>
-    local site=$1 php=$2 cert=$3 names=$4 dir="$SITES_ROOT/$1"
+render_vhost() { # <site> <php> <cert|-> <names> <upload MB>
+    local site=$1 php=$2 cert=$3 names=$4 upload=$5 dir="$SITES_ROOT/$1"
     local index="index.html"
     [ "$php" = none ] || index="index.php index.html"
     echo "# Managed by haic-web – do not edit by hand."
@@ -194,7 +218,7 @@ EOF
     index $index;
     access_log /var/log/nginx/$site.access.log;
     error_log /var/log/nginx/$site.error.log;
-    client_max_body_size 64m;
+    client_max_body_size $((upload + 8))m;
 
 EOF
     render_locations "$site" "$php"
@@ -298,8 +322,11 @@ check_cert() { # <cert> <names...> – the certificate must exist and cover all 
 # Writes vhost + pool for a site from its state, checks and reloads; restores
 # the previous files if a check fails.
 apply_site() { # <site>
-    local site=$1 user php cert aliases names
+    local site=$1 user php cert aliases names memory upload workers
     user=$(state_get "$site" user)
+    memory=$(state_get "$site" php_memory); memory=${memory:-$DEFAULT_MEMORY}
+    upload=$(state_get "$site" php_upload); upload=${upload:-$DEFAULT_UPLOAD}
+    workers=$(state_get "$site" php_workers); workers=${workers:-$DEFAULT_WORKERS}
     php=$(state_get "$site" php)
     cert=$(state_get "$site" cert)
     aliases=$(state_get "$site" aliases)
@@ -318,11 +345,11 @@ apply_site() { # <site>
     backup_file "$vhost"
     [ -n "$pool" ] && backup_file "$pool"
 
-    render_vhost "$site" "$php" "$cert" "$names" > "$tmpdir/vhost.new"
+    render_vhost "$site" "$php" "$cert" "$names" "$upload" > "$tmpdir/vhost.new"
     install -o root -g root -m 644 "$tmpdir/vhost.new" "$vhost"
     ln -sfn "$vhost" "$link"
     if [ -n "$pool" ]; then
-        render_pool "$site" "$user" "$php" > "$tmpdir/pool.new"
+        render_pool "$site" "$user" "$php" "$memory" "$upload" "$workers" > "$tmpdir/pool.new"
         install -o root -g root -m 644 "$tmpdir/pool.new" "$pool"
     fi
 
@@ -447,8 +474,12 @@ cmd_site_list() {
     for f in "$STATE_DIR"/*.env; do
         [ -e "$f" ] || continue
         site=$(basename "$f" .env)
-        printf '%s php=%s cert=%s aliases=%s\n' "$site" \
-            "$(state_get "$site" php)" "$(state_get "$site" cert)" "$(state_get "$site" aliases)"
+        printf '%s php=%s memory=%sM upload=%sM workers=%s cert=%s aliases=%s\n' "$site" \
+            "$(state_get "$site" php)" \
+            "$(v=$(state_get "$site" php_memory); echo "${v:-$DEFAULT_MEMORY}")" \
+            "$(v=$(state_get "$site" php_upload); echo "${v:-$DEFAULT_UPLOAD}")" \
+            "$(v=$(state_get "$site" php_workers); echo "${v:-$DEFAULT_WORKERS}")" \
+            "$(state_get "$site" cert)" "$(state_get "$site" aliases)"
     done
 }
 
@@ -486,6 +517,7 @@ cmd_site_add() {
     [ $# -ge 2 ] || die "usage: haic-web site-add <site> <php-version|none> [--cert <cert-name>] [<alias>...]"
     norm_site "$1"
     local site=$REPLY php=$2 cert="" aliases=()
+    local memory=$DEFAULT_MEMORY upload=$DEFAULT_UPLOAD workers=$DEFAULT_WORKERS
     shift 2
     [[ $php == none || $php =~ $PHP_RE ]] || die "invalid PHP version: $php (e.g. 8.4 or none)"
     while [ $# -gt 0 ]; do
@@ -493,6 +525,11 @@ cmd_site_add() {
             [ $# -ge 2 ] || die "--cert needs a certificate name"
             cert=$(lower "$2")
             valid_cert_name "$cert" || die "invalid certificate name: $2"
+            shift 2
+        elif [[ $1 == --memory || $1 == --upload || $1 == --workers ]]; then
+            [ $# -ge 2 ] || die "$1 needs a value"
+            check_limit "${1#--}" "$2"
+            printf -v "${1#--}" '%s' "$REPLY"
             shift 2
         else
             norm_alias "$1"
@@ -509,10 +546,10 @@ cmd_site_add() {
     if [ "$dry_run" = 1 ]; then
         echo "### user $user"
         echo "### vhost"
-        render_vhost "$site" "$php" "${cert:--}" "$names"
+        render_vhost "$site" "$php" "${cert:--}" "$names" "$upload"
         if [ "$php" != none ]; then
             echo "### pool"
-            render_pool "$site" "$user" "$php"
+            render_pool "$site" "$user" "$php" "$memory" "$upload" "$workers"
         fi
         echo "### logrotate"
         render_logrotate "$site" "$user"
@@ -547,8 +584,8 @@ cmd_site_add() {
         chmod 640 "$SITES_ROOT/$site/public/index.html"
     fi
 
-    printf 'site=%s\nuser=%s\nphp=%s\naliases=%s\ncert=%s\n' \
-        "$site" "$user" "$php" "${aliases[*]}" "$cert" > "$STATE_DIR/$site.env"
+    printf 'site=%s\nuser=%s\nphp=%s\naliases=%s\ncert=%s\nphp_memory=%s\nphp_upload=%s\nphp_workers=%s\n' \
+        "$site" "$user" "$php" "${aliases[*]}" "$cert" "$memory" "$upload" "$workers" > "$STATE_DIR/$site.env"
     if ! apply_site "$site"; then
         rm -f "$STATE_DIR/$site.env"
         fail "configuration check failed, site $site not added (files and user kept)"
@@ -581,6 +618,39 @@ cmd_site_tls() {
         fail "configuration check failed, TLS of $site unchanged"
     fi
     echo "site $site: TLS ${cert:-off}"
+}
+
+cmd_site_php() {
+    [ $# -ge 2 ] || die "usage: haic-web site-php <site> [memory=<MB>] [upload=<MB>] [workers=<N>]"
+    norm_site "$1"
+    local site=$REPLY kv key val changes=()
+    shift
+    for kv in "$@"; do
+        [[ $kv == *=* ]] || die "expected key=value: $kv"
+        key=${kv%%=*}
+        val=${kv#*=}
+        check_limit "$key" "$val"
+        changes+=("php_$key=$REPLY")
+    done
+    [ "$dry_run" = 0 ] || die "site-php has no dry run"
+    require_tools
+    lock
+    [ -f "$STATE_DIR/$site.env" ] || fail "no such site: $site"
+    [ "$(state_get "$site" php)" != none ] || fail "site $site has no PHP"
+    local f="$STATE_DIR/$site.env" old c
+    old=$(mktemp)
+    cp -p "$f" "$old"
+    for c in "${changes[@]}"; do
+        sed -i "/^${c%%=*}=/d" "$f"
+        echo "$c" >> "$f"
+    done
+    if ! apply_site "$site"; then
+        cp -p "$old" "$f"
+        rm -f "$old"
+        fail "configuration check failed, PHP limits of $site unchanged"
+    fi
+    rm -f "$old"
+    echo "site $site: memory $(state_get "$site" php_memory)M, upload $(state_get "$site" php_upload)M, workers $(state_get "$site" php_workers)"
 }
 
 cmd_site_del() {
@@ -756,12 +826,13 @@ cmd_sftp_key_del() {
 [ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-tls|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del ..."
 action=$1
 shift
-case "$action" in setup|site-add|site-tls|site-del|sftp-setup|sftp-key-add|sftp-key-del) audit "haic-web $action $*" ;; esac
+case "$action" in setup|site-add|site-php|site-tls|site-del|sftp-setup|sftp-key-add|sftp-key-del) audit "haic-web $action $*" ;; esac
 case "$action" in
     setup)     cmd_setup "$@" ;;
     site-list) cmd_site_list "$@" ;;
     site-show) cmd_site_show "$@" ;;
     site-add)  cmd_site_add "$@" ;;
+    site-php)  cmd_site_php "$@" ;;
     site-tls)  cmd_site_tls "$@" ;;
     site-del)  cmd_site_del "$@" ;;
     sftp-setup)    cmd_sftp_setup "$@" ;;
