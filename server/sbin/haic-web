@@ -14,6 +14,7 @@
 #   haic-web sftp-key-list <site>
 #   haic-web sftp-key-add <site> <key-type> <base64> [<comment>]
 #   haic-web sftp-key-del <site> <SHA256:fingerprint>
+#   haic-web sftp-db-tunnel <site> on|off
 #
 # site: the primary domain (example.cz); aliases are further hostnames
 # (www.example.cz, *.example.cz). php-version: an installed PHP-FPM version
@@ -36,6 +37,11 @@
 # root-owned file per user (/etc/ssh/haic-sftp-keys/<user>), so they cannot
 # be changed over SFTP. The sshd drop-in is checked with sshd -t before a
 # reload; access of other users is not affected.
+#
+# Database access: with sftp-db-tunnel on, the site user may additionally
+# open an SSH tunnel to the local MariaDB (127.0.0.1:3306) – nothing else,
+# no remote forwarding. Desktop tools (DBeaver, HeidiSQL, ...) connect
+# "via SSH" with the SFTP key and the credentials from private/db-*.env.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -53,6 +59,7 @@ NGINX_GLOBAL=/etc/nginx/conf.d/haic.conf
 LE_LIVE=/etc/letsencrypt/live
 BACKUP_DIR=/var/backups/haic/web
 SFTP_GROUP=haic-sftp
+TUNNEL_GROUP=haic-dbtunnel
 SFTP_KEYS=/etc/ssh/haic-sftp-keys
 SSHD_DROPIN=/etc/ssh/sshd_config.d/haic-sftp.conf
 LOGROTATE_DIR=/etc/logrotate.d
@@ -228,6 +235,15 @@ EOF
 render_sshd_dropin() {
     cat <<EOF
 # Managed by haic-web – do not edit by hand.
+# sshd uses the first value found for each keyword, so the tunnel block must
+# come before the SFTP block (which forbids forwarding for everyone else).
+
+# Site users with database access: SSH tunnel to the local MariaDB only.
+Match Group $TUNNEL_GROUP
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:3306 localhost:3306
+    PermitListen none
+
 # SFTP-only access for haic-web site users, chrooted to /srv/www/<site>.
 Match Group $SFTP_GROUP
     ChrootDirectory %h
@@ -507,7 +523,7 @@ cmd_site_show() {
     cat "$LOGROTATE_DIR/haic-site-$site" 2>/dev/null || echo "(missing)"
     echo "### sftp"
     if [ -s "$SFTP_KEYS/$user" ] && id -nG "$user" | tr ' ' '\n' | grep -qx "$SFTP_GROUP"; then
-        echo "enabled for user $user, keys: $(grep -c . "$SFTP_KEYS/$user")"
+        echo "enabled for user $user, keys: $(grep -c . "$SFTP_KEYS/$user"), database tunnel: $(in_group "$user" "$TUNNEL_GROUP" && echo on || echo off)"
     else
         echo "disabled"
     fi
@@ -695,9 +711,12 @@ sftp_disable() { # <user>
         backup_file "$SFTP_KEYS/$user"
         rm -f "$SFTP_KEYS/$user"
     fi
-    if getent group "$SFTP_GROUP" >/dev/null && id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx "$SFTP_GROUP"; then
-        gpasswd -d "$user" "$SFTP_GROUP" >/dev/null
-    fi
+    local g
+    for g in "$SFTP_GROUP" "$TUNNEL_GROUP"; do
+        if getent group "$g" >/dev/null && id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx "$g"; then
+            gpasswd -d "$user" "$g" >/dev/null
+        fi
+    done
 }
 
 require_sftp_setup() {
@@ -718,6 +737,7 @@ cmd_sftp_setup() {
     command -v sshd >/dev/null || fail "sshd not found"
     lock
     getent group "$SFTP_GROUP" >/dev/null || groupadd --system "$SFTP_GROUP"
+    getent group "$TUNNEL_GROUP" >/dev/null || groupadd --system "$TUNNEL_GROUP"
     install -d -o root -g root -m 755 "$SFTP_KEYS"
 
     local tmp old=""
@@ -827,10 +847,38 @@ cmd_sftp_key_del() {
     fi
 }
 
-[ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-tls|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del ..."
+in_group() { id -nG "$1" 2>/dev/null | tr ' ' '\n' | grep -qx "$2"; }
+
+cmd_sftp_db_tunnel() {
+    [ $# -eq 2 ] || die "usage: haic-web sftp-db-tunnel <site> on|off"
+    norm_site "$1"
+    local site=$REPLY state=$2
+    case "$state" in on|off) ;; *) die "expected on or off: $state" ;; esac
+    [ "$dry_run" = 0 ] || die "sftp-db-tunnel has no dry run"
+    lock
+    require_sftp_setup
+    grep -q "Match Group $TUNNEL_GROUP" "$SSHD_DROPIN" \
+        || fail "sshd drop-in has no tunnel block yet – run: haic-web sftp-setup"
+    require_site "$site"
+    local user
+    user=$(state_get "$site" user)
+    if [ "$state" = on ]; then
+        [ -s "$SFTP_KEYS/$user" ] && in_group "$user" "$SFTP_GROUP" \
+            || fail "SFTP is not enabled for $site – add a key first (sftp-key-add)"
+        usermod -a -G "$TUNNEL_GROUP" "$user"
+        echo "database tunnel for $site on: ssh -N -L 3306:127.0.0.1:3306 $user@<server> (SFTP key), then connect to 127.0.0.1:3306 with the credentials from private/db-*.env"
+    else
+        if in_group "$user" "$TUNNEL_GROUP"; then
+            gpasswd -d "$user" "$TUNNEL_GROUP" >/dev/null
+        fi
+        echo "database tunnel for $site off"
+    fi
+}
+
+[ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-php|site-tls|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
 action=$1
 shift
-case "$action" in setup|site-add|site-php|site-tls|site-del|sftp-setup|sftp-key-add|sftp-key-del) audit "haic-web $action $*" ;; esac
+case "$action" in setup|site-add|site-php|site-tls|site-del|sftp-setup|sftp-key-add|sftp-key-del|sftp-db-tunnel) audit "haic-web $action $*" ;; esac
 case "$action" in
     setup)     cmd_setup "$@" ;;
     site-list) cmd_site_list "$@" ;;
@@ -843,5 +891,6 @@ case "$action" in
     sftp-key-list) cmd_sftp_key_list "$@" ;;
     sftp-key-add)  cmd_sftp_key_add "$@" ;;
     sftp-key-del)  cmd_sftp_key_del "$@" ;;
+    sftp-db-tunnel) cmd_sftp_db_tunnel "$@" ;;
     *)         die "action not allowed: $action" ;;
 esac
