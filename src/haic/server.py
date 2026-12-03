@@ -14,7 +14,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from . import accounts, audit, config, inventory, release, remote
+from . import accounts, audit, config, health, inventory, release, remote
 
 BASE_INSTRUCTIONS = """\
 Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on Debian 13.
@@ -612,6 +612,46 @@ async def site_purge(server: str, site: str) -> str:
     directory and the site user are removed. Refused while the site exists or
     has databases. Only after explicit confirmation."""
     return _text(await _helper(server, "haic-web", "site-purge", site, timeout=900))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def health_check(server: str | None = None, verbose: bool = False) -> dict:
+    """Health of all servers (or one): system (disk, RAM, load, pending
+    reboot), services and config tests, certificates (expiry, renewal timer),
+    sites (HTTPS answer and the certificate nginx actually serves), DNS
+    (secondaries in sync, delegation), database dumps (age, timer), fail2ban,
+    and whether the haic helpers are up to date. Status per check: ok / warn /
+    crit; problems first. verbose=True lists every check."""
+    names = [server] if server else [s["name"] for s in list_servers()]
+    try:
+        rel = await _release()
+    except ToolError as e:
+        rel = None
+        rel_error = str(e)
+
+    async def one(name: str) -> dict:
+        try:
+            res = await _helper(name, "haic-health", "check", timeout=180)
+        except ToolError as e:
+            return health.summarize([health.Check("crit", "reachable", str(e))], verbose)
+        if not res.ok and not res.stdout.strip():
+            return health.summarize([health.Check("crit", "haic-health", str(_error(res)))], verbose)
+        checks = health.parse(res.stdout)
+        if rel is None:
+            checks.append(health.Check("warn", "helpers", f"cannot fetch the signed release: {rel_error}"))
+        else:
+            st = await _helper(name, "haic-update", "status")
+            installed = release.parse_manifest(st.stdout).get("version", "")
+            if installed == rel.version:
+                checks.append(health.Check("ok", "helpers", f"up to date ({installed[:7]})"))
+            else:
+                checks.append(health.Check("warn", "helpers",
+                                           f"installed {installed[:7] or 'none'}, latest {rel.version[:7]} – helpers_update"))
+        return health.summarize(checks, verbose)
+
+    results = await asyncio.gather(*(one(n) for n in names))
+    servers = dict(zip(names, results))
+    return {"status": health.worst(r["status"] for r in servers.values()), "servers": servers}
 
 
 # ------------------------------------------------------------- accounts
