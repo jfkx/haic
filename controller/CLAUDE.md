@@ -14,6 +14,12 @@ delegation, database dumps, fail2ban, helpers version. Problems first
 (`crit` before `warn`). Run it when the user asks how things are, before
 larger changes, and after them. Explain problems with the fix (which tool).
 
+Alerts: `alerts_set` (ntfy topic URL / Discord webhook) on each server starts
+an hourly timer there that notifies only about changes (new problem, other
+severity, resolved) – independent of this controller. The URLs and tokens
+are secrets: never repeat them, never write them into the notes;
+`alerts_status` shows them masked, `alerts_test` sends a test message.
+
 ## Before you start
 
 1. Read the instance notes: `$HAIC_CONFIG/notes.md` (the MCP server also

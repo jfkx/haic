@@ -24,7 +24,7 @@ Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_ad
 dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
 site_add/tls/delete/php_limits/purge,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
-guard_setup/unban, account_create/delete;
+guard_setup/unban, account_create/delete, alerts_set/remove/test;
 all others are read-only.
 """
 
@@ -652,6 +652,39 @@ async def health_check(server: str | None = None, verbose: bool = False) -> dict
     results = await asyncio.gather(*(one(n) for n in names))
     servers = dict(zip(names, results))
     return {"status": health.worst(r["status"] for r in servers.values()), "servers": servers}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def alerts_status(server: str) -> str:
+    """Alert channels of a server (ntfy / Discord, masked), whether the hourly
+    health timer runs, and how many problems it currently knows about."""
+    return _text(await _helper(server, "haic-health", "alerts-status"))
+
+
+@write_tool(WRITE)
+async def alerts_set(server: str, channel: str, url: str, token: str | None = None) -> str:
+    """Configure an alert channel on a server and start the hourly health
+    timer: channel "ntfy" (url = https://<ntfy server>/<topic>, token =
+    optional access token tk_… for a protected topic) or "discord" (url =
+    the channel's webhook URL). The timer runs the health check and notifies
+    only about changes (new problem, other severity, resolved). url and token
+    are secrets: stored root-only on the server, masked in all output and in
+    the audit log – never repeat them back to the user."""
+    args = ["alerts-set", channel, url] + ([token] if token else [])
+    return _text(await _helper(server, "haic-health", *args))
+
+
+@write_tool(WRITE)
+async def alerts_remove(server: str, channel: str) -> str:
+    """Remove an alert channel (ntfy or discord); with no channel left the
+    hourly timer is stopped."""
+    return _text(await _helper(server, "haic-health", "alerts-remove", channel))
+
+
+@write_tool(WRITE)
+async def alerts_test(server: str) -> str:
+    """Send a test notification to all configured channels of a server."""
+    return _text(await _helper(server, "haic-health", "alerts-test"))
 
 
 # ------------------------------------------------------------- accounts

@@ -1,7 +1,13 @@
 #!/bin/bash
-# haic-health – health check of a server managed by haic (read-only).
+# haic-health – health check of a server managed by haic, and alerts.
 #
-# Usage: haic-health check
+# Usage: haic-health check                    run the checks, print them
+#        haic-health run                      timer: check, notify about changes
+#        haic-health alerts-status
+#        haic-health alerts-set ntfy <url> [<token>]
+#        haic-health alerts-set discord <webhook-url>
+#        haic-health alerts-remove ntfy|discord
+#        haic-health alerts-test
 #
 # Output: one line per check, tab-separated: <status> <check> <detail>
 #   status: ok | warn | crit
@@ -11,12 +17,39 @@
 # Thresholds: disk >85 % warn / >95 % crit; available RAM <10 % warn;
 # load >2×CPUs warn; certificates <21 days warn / <7 days crit; newest
 # database dump >36 h warn / >72 h crit.
+#
+# Alerts: haic-health.timer runs `run` hourly; it compares the problems with
+# the previous run and notifies only about changes (new problem, other
+# severity, resolved) to ntfy and/or Discord. The ntfy topic URL / token and
+# the Discord webhook are secrets: kept in /etc/haic/alerts.conf (root, 0600),
+# shown masked, never logged.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 die() { echo "haic-health: $*" >&2; exit 2; }
+fail() { echo "haic-health: $*" >&2; exit 1; }
 
-[ $# -eq 1 ] && [ "$1" = check ] || die "usage: haic-health check"
+CONF=/etc/haic/alerts.conf
+STATE_DIR=/var/lib/haic/health
+UNIT=/etc/systemd/system/haic-health
+NTFY_RE='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_-]{1,64}$'
+NTFY_TOKEN_RE='^tk_[A-Za-z0-9]{10,64}$'
+DISCORD_RE='^https://(discord\.com|discordapp\.com|canary\.discord\.com)/api/webhooks/[0-9]{5,25}/[A-Za-z0-9_-]{20,100}$'
+
+# Test mode (non-root only; under sudo the uid is 0 and it is ignored):
+# HAIC_HEALTH_STATE_DIR = state directory, HAIC_HEALTH_INPUT = file with
+# check output to use instead of running the checks; notifications are
+# printed instead of sent.
+test_mode=0
+if [ "$(id -u)" -ne 0 ] && [ -n "${HAIC_HEALTH_STATE_DIR:-}" ]; then
+    test_mode=1
+    STATE_DIR=$HAIC_HEALTH_STATE_DIR
+    CONF=$STATE_DIR/alerts.conf
+fi
+
+audit() { [ "$test_mode" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
+run_checks() {
 
 out() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
 active() { systemctl is-active --quiet "$1" 2>/dev/null; }
@@ -146,3 +179,178 @@ if command -v fail2ban-client >/dev/null && active fail2ban; then
     jails=$(fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p')
     out ok fail2ban "jails: ${jails:-none}"
 fi
+}
+
+# ------------------------------------------------------------- alerts
+
+conf_get() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" || true; }
+
+conf_set() { # <key> <value|empty to remove>
+    install -d -m 700 "$(dirname "$CONF")"
+    local tmp
+    tmp=$(mktemp)
+    chmod 600 "$tmp"
+    [ -f "$CONF" ] && grep -v "^$1=" "$CONF" > "$tmp" || true
+    [ -z "$2" ] || printf '%s=%s\n' "$1" "$2" >> "$tmp"
+    mv "$tmp" "$CONF"
+    chmod 600 "$CONF"
+}
+
+mask() { # keep the scheme/host and the last 4 characters
+    local v=$1
+    [ -n "$v" ] || { echo "-"; return; }
+    printf '%s…%s' "$(sed -E 's#^(https://[^/]+/).*#\1#' <<<"$v")" "${v: -4}"
+}
+
+json_escape() {
+    sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/ /g' | awk 'BEGIN { ORS = "" } NR > 1 { print "\\n" } { print }'
+}
+
+send() { # <title> <priority 1-5> <tags> ; body on stdin
+    local title=$1 prio=$2 tags=$3 body ntfy token discord rc=0
+    body=$(cat)
+    ntfy=$(conf_get NTFY_URL)
+    token=$(conf_get NTFY_TOKEN)
+    discord=$(conf_get DISCORD_WEBHOOK)
+    if [ "$test_mode" = 1 ]; then
+        printf '=== %s [prio %s, tags %s]\n%s\n' "$title" "$prio" "$tags" "$body"
+        [ -z "$discord" ] || printf '=== discord json\n{"username": "haic", "content": "**%s**\\n%s"}\n' \
+            "$(printf '%s' "$title" | json_escape)" "$(printf '%s' "$body" | head -c 1800 | json_escape)"
+        return 0
+    fi
+    if [ -n "$ntfy" ]; then
+        local auth=()
+        [ -z "$token" ] || auth=(-H "Authorization: Bearer $token")
+        printf '%s' "$body" | curl -fsS --max-time 20 -o /dev/null "${auth[@]}" \
+            -H "Title: $title" -H "Priority: $prio" -H "Tags: $tags" --data-binary @- "$ntfy" \
+            || { echo "ntfy: sending failed" >&2; rc=1; }
+    fi
+    if [ -n "$discord" ]; then
+        printf '{"username": "haic", "content": "**%s**\\n%s"}' \
+            "$(printf '%s' "$title" | json_escape)" "$(printf '%s' "$body" | head -c 1800 | json_escape)" \
+            | curl -fsS --max-time 20 -o /dev/null -H 'Content-Type: application/json' --data-binary @- "$discord" \
+            || { echo "discord: sending failed" >&2; rc=1; }
+    fi
+    return $rc
+}
+
+have_channels() { [ -n "$(conf_get NTFY_URL)$(conf_get DISCORD_WEBHOOK)" ]; }
+
+cmd_run() {
+    local host current prev new resolved
+    host=$(hostname -f 2>/dev/null || hostname)
+    install -d -m 700 "$STATE_DIR"
+    current=$(mktemp)
+    if [ "$test_mode" = 1 ] && [ -n "${HAIC_HEALTH_INPUT:-}" ]; then
+        awk -F'\t' '$1 != "ok" { print $1 "\t" $2 "\t" $3 }' "$HAIC_HEALTH_INPUT" | sort -t$'\t' -k2,2 > "$current"
+    else
+        run_checks | awk -F'\t' '$1 != "ok" { print $1 "\t" $2 "\t" $3 }' | sort -t$'\t' -k2,2 > "$current"
+    fi
+    prev="$STATE_DIR/problems"
+    [ -f "$prev" ] || : > "$prev"
+
+    # new or changed severity (keyed by status + name); resolved = name gone
+    # (FILENAME instead of NR == FNR: the first file may be empty)
+    new=$(awk -F'\t' 'FILENAME == ARGV[1] { seen[$1 FS $2] = 1; next } !(($1 FS $2) in seen)' "$prev" "$current")
+    resolved=$(awk -F'\t' 'FILENAME == ARGV[1] { now[$2] = 1; next } !($2 in now)' "$current" "$prev")
+
+    if [ -n "$new$resolved" ] && have_channels; then
+        local crit warn prio tags title body=""
+        crit=$(grep -c '^crit' "$current" || true)
+        warn=$(grep -c '^warn' "$current" || true)
+        if [ "$crit" -gt 0 ]; then prio=5; tags=rotating_light
+        elif [ "$warn" -gt 0 ]; then prio=3; tags=warning
+        else prio=2; tags=white_check_mark; fi
+        title="haic $host: $([ "$crit$warn" = 00 ] && echo "all ok" || echo "$crit crit, $warn warn")"
+        if [ -n "$new" ]; then
+            body+=$(awk -F'\t' '{ printf "%s %s – %s\n", ($1 == "crit" ? "🔴" : "🟠"), $2, $3 }' <<<"$new")$'\n'
+        fi
+        if [ -n "$resolved" ]; then
+            body+=$(awk -F'\t' '{ printf "✅ %s resolved\n", $2 }' <<<"$resolved")$'\n'
+        fi
+        printf '%s' "$body" | send "$title" "$prio" "$tags" || true
+    fi
+    mv "$current" "$prev"
+    chmod 600 "$prev"
+    echo "problems: $(grep -c . "$prev" || true), new/changed: $(grep -c . <<<"$new" || true), resolved: $(grep -c . <<<"$resolved" || true)"
+}
+
+install_timer() {
+    [ "$test_mode" = 0 ] || return 0
+    printf '%s\n' "# Managed by haic-health." "[Unit]" "Description=haic: health check and alerts" "" \
+        "[Service]" "Type=oneshot" "ExecStart=/usr/local/sbin/haic-health run" > "$UNIT.service"
+    printf '%s\n' "# Managed by haic-health." "[Unit]" "Description=haic: hourly health check" "" \
+        "[Timer]" "OnCalendar=hourly" "RandomizedDelaySec=5m" "Persistent=true" "" \
+        "[Install]" "WantedBy=timers.target" > "$UNIT.timer"
+    systemctl daemon-reload
+    systemctl enable --now haic-health.timer >/dev/null 2>&1
+}
+
+remove_timer() {
+    [ "$test_mode" = 0 ] || return 0
+    systemctl disable --now haic-health.timer >/dev/null 2>&1 || true
+    rm -f "$UNIT.service" "$UNIT.timer"
+    systemctl daemon-reload
+}
+
+cmd_alerts_status() {
+    echo "ntfy=$(mask "$(conf_get NTFY_URL)")$([ -n "$(conf_get NTFY_TOKEN)" ] && echo ' (token set)')"
+    echo "discord=$(mask "$(conf_get DISCORD_WEBHOOK)")"
+    echo "timer=$( [ "$test_mode" = 1 ] && echo test || systemctl is-active haic-health.timer 2>/dev/null || true)"
+    echo "known_problems=$(grep -c . "$STATE_DIR/problems" 2>/dev/null || echo 0)"
+}
+
+cmd_alerts_set() {
+    local channel=${1:-} url=${2:-} token=${3:-}
+    case "$channel" in
+        ntfy)
+            [ $# -ge 2 ] && [ $# -le 3 ] || die "usage: haic-health alerts-set ntfy <url> [<token>]"
+            [[ $url =~ $NTFY_RE ]] || die "invalid ntfy topic URL (https://<server>/<topic>)"
+            [ -z "$token" ] || [[ $token =~ $NTFY_TOKEN_RE ]] || die "invalid ntfy access token (tk_…)"
+            audit "haic-health alerts-set ntfy (url hidden)"
+            conf_set NTFY_URL "$url"
+            conf_set NTFY_TOKEN "$token" ;;
+        discord)
+            [ $# -eq 2 ] || die "usage: haic-health alerts-set discord <webhook-url>"
+            [[ $url =~ $DISCORD_RE ]] || die "invalid Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>)"
+            audit "haic-health alerts-set discord (url hidden)"
+            conf_set DISCORD_WEBHOOK "$url" ;;
+        *) die "channel must be ntfy or discord" ;;
+    esac
+    install_timer
+    cmd_alerts_status
+}
+
+cmd_alerts_remove() {
+    [ $# -eq 1 ] || die "usage: haic-health alerts-remove ntfy|discord"
+    case "$1" in
+        ntfy) audit "haic-health alerts-remove ntfy"; conf_set NTFY_URL ""; conf_set NTFY_TOKEN "" ;;
+        discord) audit "haic-health alerts-remove discord"; conf_set DISCORD_WEBHOOK "" ;;
+        *) die "channel must be ntfy or discord" ;;
+    esac
+    have_channels || remove_timer
+    cmd_alerts_status
+}
+
+cmd_alerts_test() {
+    have_channels || fail "no alert channel configured (alerts-set)"
+    local host
+    host=$(hostname -f 2>/dev/null || hostname)
+    printf 'Test message – alerts from %s reach this channel.\nCurrent problems: %s\n' "$host" \
+        "$(grep -c . "$STATE_DIR/problems" 2>/dev/null || echo 0)" \
+        | send "haic $host: test" 3 bell
+    echo "test message sent"
+}
+
+[ $# -ge 1 ] || die "usage: haic-health check|run|alerts-status|alerts-set|alerts-remove|alerts-test"
+action=$1
+shift
+case "$action" in
+    check)         [ $# -eq 0 ] || die "usage: haic-health check"; run_checks ;;
+    run)           [ $# -eq 0 ] || die "usage: haic-health run"; cmd_run ;;
+    alerts-status) [ $# -eq 0 ] || die "usage: haic-health alerts-status"; cmd_alerts_status ;;
+    alerts-set)    cmd_alerts_set "$@" ;;
+    alerts-remove) cmd_alerts_remove "$@" ;;
+    alerts-test)   [ $# -eq 0 ] || die "usage: haic-health alerts-test"; cmd_alerts_test ;;
+    *)             die "action not allowed: $action" ;;
+esac
