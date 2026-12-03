@@ -41,7 +41,7 @@ class StepFailed(RuntimeError):
 @dataclass
 class Step:
     name: str
-    status: str          # done | skipped | planned | warning | failed
+    status: str          # done | skipped | ok | planned | not requested | warning | failed
     detail: str = ""
 
 
@@ -173,9 +173,13 @@ async def _site_line(r: _Runner, web: Server, domain: str) -> str | None:
     return None
 
 
-def _site_cert(line: str) -> str:
-    m = re.search(r"\bcert=(\S*)", line)
+def _site_field(line: str, key: str) -> str:
+    m = re.search(rf"\b{key}=(\S*)", line)
     return m.group(1) if m else ""
+
+
+def _site_cert(line: str) -> str:
+    return _site_field(line, "cert")
 
 
 async def _zone_exists(r: _Runner, dns: Server, domain: str) -> bool:
@@ -241,7 +245,7 @@ async def create(call: Call, topo: Topology, *, php: str = "8.4", database: str 
                          if l.split()[1:2] == [d]]
                 state = "; ".join(f"{l.split()[0]} {l.split()[-1]}" for l in lines)
                 if lines and all(l.split()[-1] == "ok" for l in lines):
-                    r.add("secondaries", "done", state)
+                    r.add("secondaries", "ok", state)
                     break
                 if waited >= SECONDARY_WAIT:
                     r.add("secondaries", "warning", f"not in sync after {waited}s: {state}")
@@ -258,7 +262,7 @@ async def create(call: Call, topo: Topology, *, php: str = "8.4", database: str 
             info = _kv(await r.read(dns, "haic-dns", "zone-delegation", d))
             delegated = info.get("delegated") == "yes"
             if delegated:
-                r.add("delegation", "done", f"public resolvers see {info.get('zone_ns', '')}")
+                r.add("delegation", "ok", f"public resolvers see {info.get('zone_ns', '')}")
             else:
                 r.add("delegation", "warning",
                       f"domain not (fully) delegated to {', '.join(topo.nameservers)} – public resolvers see "
@@ -291,10 +295,17 @@ async def create(call: Call, topo: Topology, *, php: str = "8.4", database: str 
             await r.write(web, "haic-web", "site-tls", d, d)
             r.did("site", f"site {d} exists – HTTPS enabled with certificate {d}")
         else:
-            r.add("site", "skipped", f"site exists: {line}")
+            current = _site_field(line, "php")
+            if current and current != php:
+                r.add("site", "warning", f"site exists but runs PHP {current}, requested {php} – not changed "
+                      f"automatically (site_php_limits with php_version={php} switches it)")
+            else:
+                r.add("site", "skipped", f"site exists: {line}")
 
         # 7. database
-        if database:
+        if not database:
+            r.add("database", "not requested")
+        else:
             dbs = await r.read(web, "haic-db", "list")
             if any(l.split()[:1] == [database] for l in dbs.splitlines()):
                 r.add("database", "skipped", f"database {database} exists")
@@ -303,13 +314,17 @@ async def create(call: Call, topo: Topology, *, php: str = "8.4", database: str 
                 r.did("database", f"database {database}; credentials in /srv/www/{d}/private/db-{database}.env")
 
         # 8. SFTP / database tunnel
-        if sftp_key:
+        if not sftp_key:
+            r.add("sftp", "not requested")
+        else:
             parts = sftp_key.strip().split()
             if len(parts) not in (2, 3):
                 raise StepFailed("sftp_key must be '<type> <base64> [comment]'")
             out = await r.write(web, "haic-web", "sftp-key-add", d, *parts)
             r.did("sftp", out.strip().splitlines()[-1] if out.strip() else f"key for {d}")
-        if db_tunnel:
+        if not db_tunnel:
+            r.add("db_tunnel", "not requested")
+        else:
             await r.write(web, "haic-web", "sftp-db-tunnel", d, "on")
             r.did("db_tunnel", f"SSH tunnel to MariaDB for {d}")
     except StepFailed as e:

@@ -22,7 +22,7 @@ Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
 dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
-site_add/tls/delete/php_limits,
+site_add/tls/delete/php_limits/purge,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban, account_create/delete;
 all others are read-only.
@@ -544,18 +544,23 @@ async def db_restore(server: str, name: str, backup: str) -> str:
 @write_tool(WRITE)
 async def site_php_limits(
     server: str, site: str, memory_mb: int | None = None, upload_mb: int | None = None,
-    workers: int | None = None,
+    workers: int | None = None, php_version: str | None = None,
 ) -> str:
-    """Change PHP limits of a site: memory_mb (memory_limit, 32–4096),
-    upload_mb (max upload, 1–4096; POST body and nginx limit get 8 MB more),
-    workers (max PHP processes of the site's pool, 1–200). Checked with
-    nginx -t / php-fpm -t and rolled back on failure; the pool is reloaded."""
+    """Change PHP settings of a site: php_version (an installed PHP-FPM version
+    like "8.4", or "none" for a static site – the site's pool moves to that
+    version), memory_mb (memory_limit, 32–4096), upload_mb (max upload,
+    1–4096; POST body and nginx limit get 8 MB more), workers (max PHP
+    processes of the site's pool, 1–200). Checked with nginx -t / php-fpm -t
+    and rolled back on failure; the pool is reloaded. A version change can
+    break an application – only with the user's OK."""
     args = ["site-php", site]
+    if php_version:
+        args.append(f"version={php_version}")
     for key, value in (("memory", memory_mb), ("upload", upload_mb), ("workers", workers)):
         if value is not None:
             args.append(f"{key}={value}")
     if len(args) == 2:
-        raise ToolError("give at least one of memory_mb, upload_mb, workers")
+        raise ToolError("give at least one of php_version, memory_mb, upload_mb, workers")
     return _text(await _helper(server, "haic-web", *args))
 
 
@@ -591,6 +596,22 @@ async def site_db_tunnel(server: str, site: str, enabled: bool) -> str:
     private/db-<name>.env. After a helpers update, run sftp_setup once so sshd
     gets the tunnel block."""
     return _text(await _helper(server, "haic-web", "sftp-db-tunnel", site, "on" if enabled else "off"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def site_leftovers(server: str) -> str:
+    """Directories in /srv/www of sites that were deleted (site_delete keeps
+    files and the site user): name, size, user."""
+    return _text(await _helper(server, "haic-web", "site-leftovers"))
+
+
+@write_tool(DESTRUCTIVE)
+async def site_purge(server: str, site: str) -> str:
+    """Finally remove the leftovers of a deleted site: its files are archived
+    to /var/backups/haic/web/<site>-files-<time>.tar.gz (verified), then the
+    directory and the site user are removed. Refused while the site exists or
+    has databases. Only after explicit confirmation."""
+    return _text(await _helper(server, "haic-web", "site-purge", site, timeout=900))
 
 
 # ------------------------------------------------------------- accounts
