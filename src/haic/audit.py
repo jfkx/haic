@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 MAX_BYTES = 5 * 1024 * 1024
+# Arguments that may carry secrets (webhook URLs, tokens) are never logged.
+SECRET_ARGS = {"url", "token", "webhook", "password", "secret"}
 BACKUPS = 10
 OUTPUT_EXCERPT = 2000
 
@@ -101,6 +103,7 @@ def audited(instance: Callable[[], str]) -> Callable:
                 call_args = dict(sig.bind_partial(*args, **kwargs).arguments)
             except TypeError:
                 call_args = dict(kwargs)
+            call_args = {k: ("<redacted>" if k in SECRET_ARGS and v else v) for k, v in call_args.items()}
             entry: dict[str, Any] = {
                 "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "instance": instance(),

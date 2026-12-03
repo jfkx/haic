@@ -1,0 +1,93 @@
+"""Alert change detection of haic-health (test mode: HAIC_HEALTH_STATE_DIR, non-root)."""
+
+import asyncio
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from haic import audit
+
+H = Path(__file__).resolve().parents[1] / "server" / "sbin" / "haic-health"
+
+
+def h(state, *args, input_file=None):
+    env = {**os.environ, "HAIC_HEALTH_STATE_DIR": str(state)}
+    if input_file:
+        env["HAIC_HEALTH_INPUT"] = str(input_file)
+    return subprocess.run([str(H), *args], capture_output=True, text=True, env=env)
+
+
+def run_with(state, lines):
+    f = state / "input"
+    f.write_text("".join(f"{s}\t{n}\t{d}\n" for s, n, d in lines))
+    res = h(state, "run", input_file=f)
+    assert res.returncode == 0, res.stderr
+    return res.stdout
+
+
+def test_notifies_only_changes(tmp_path):
+    assert h(tmp_path, "alerts-set", "ntfy", "https://ntfy.sh/haic-test-topic").returncode == 0
+    assert oct((tmp_path / "alerts.conf").stat().st_mode)[-3:] == "600"
+    out = run_with(tmp_path, [("ok", "disk", "50%"), ("warn", "cert:a", "15 days"), ("crit", "service:nginx", "failed")])
+    assert "1 crit, 1 warn" in out and "🟠 cert:a" in out and "🔴 service:nginx" in out
+    out = run_with(tmp_path, [("warn", "cert:a", "15 days"), ("crit", "service:nginx", "failed")])
+    assert "===" not in out                                   # nothing changed
+    out = run_with(tmp_path, [("crit", "cert:a", "5 days"), ("ok", "service:nginx", "active")])
+    assert "🔴 cert:a – 5 days" in out and "✅ service:nginx resolved" in out
+    out = run_with(tmp_path, [("ok", "cert:a", "89 days")])
+    assert "all ok" in out and "✅ cert:a resolved" in out
+
+
+def test_no_channel_no_message(tmp_path):
+    out = run_with(tmp_path, [("crit", "service:nginx", "failed")])
+    assert "===" not in out and "problems: 1" in out
+
+
+def test_discord_payload_is_json(tmp_path):
+    h(tmp_path, "alerts-set", "discord", "https://discord.com/api/webhooks/123456789012/" + "a" * 40)
+    out = run_with(tmp_path, [("crit", "x", 'quote " and \\ backslash')])
+    payload = out.split("=== discord json\n", 1)[1].splitlines()[0]
+    data = json.loads(payload)
+    assert data["username"] == "haic" and 'quote " and \\ backslash' in data["content"]
+
+
+def test_status_is_masked(tmp_path):
+    h(tmp_path, "alerts-set", "ntfy", "https://ntfy.sh/very-secret-topic-name", "tk_abcdefghijklmnop")
+    out = h(tmp_path, "alerts-status").stdout
+    assert "very-secret" not in out and "tk_" not in out and "(token set)" in out
+
+
+@pytest.mark.parametrize("args", [
+    ("alerts-set", "ntfy", "http://ntfy.sh/topic"),
+    ("alerts-set", "ntfy", "https://ntfy.sh/topic;id"),
+    ("alerts-set", "ntfy", "https://ntfy.sh/a/b"),
+    ("alerts-set", "ntfy", "https://ntfy.sh/topic", "token"),
+    ("alerts-set", "discord", "https://evil.example/api/webhooks/1/x"),
+    ("alerts-set", "discord", "https://discord.com/api/webhooks/123456789012/short"),
+    ("alerts-set", "slack", "https://hooks.slack.com/x"),
+    ("alerts-remove", "email"),
+    ("alerts-test", "x"),
+    ("run", "x"),
+    ("check", "x"),
+    (),
+])
+def test_rejects(tmp_path, args):
+    res = h(tmp_path, *args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
+def test_audit_redacts_secret_args(tmp_path, monkeypatch):
+    monkeypatch.setenv("HAIC_AUDIT_LOG", str(tmp_path / "a.jsonl"))
+    audit._logger = None
+
+    @audit.audited(lambda: "t")
+    async def alerts_set(server: str, channel: str, url: str, token: str | None = None) -> str:
+        return "ok"
+
+    asyncio.run(alerts_set("web1", "ntfy", "https://ntfy.sh/secret-topic", token="tk_secret"))
+    entry = json.loads((tmp_path / "a.jsonl").read_text())
+    assert entry["args"] == {"server": "web1", "channel": "ntfy", "url": "<redacted>", "token": "<redacted>"}
+    audit._logger = None
