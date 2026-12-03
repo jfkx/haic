@@ -144,6 +144,7 @@ src/haic/release.py         signed helper bundle (helpers-release, cache in ~/.c
 src/haic/server.py          MCP server – tools (entry point `haic-mcp`)
 src/haic/audit.py           audit log of write tools (JSON lines, rotated)
 src/haic/accounts.py        hosting accounts: composite, resumable flow over the helpers
+src/haic/health.py          health check summary (haic-health output → ok/warn/crit)
 server/sbin/haic-*          server helper scripts, run as root via sudo
 server/sbin/haic-update     installs a signed helper bundle (no root needed)
 server/bootstrap.sh         one-time server preparation (root)

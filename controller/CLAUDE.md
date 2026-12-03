@@ -6,6 +6,14 @@ exclusively through the tools of the `haic` MCP server. This container is
 for operations only – haic is developed elsewhere (public repository
 `jfkx/haic`, changes via PRs).
 
+## Health
+
+`health_check` – all servers at once: system, services and config tests,
+certificates, sites (the certificate actually served), DNS secondaries and
+delegation, database dumps, fail2ban, helpers version. Problems first
+(`crit` before `warn`). Run it when the user asks how things are, before
+larger changes, and after them. Explain problems with the fix (which tool).
+
 ## Before you start
 
 1. Read the instance notes: `$HAIC_CONFIG/notes.md` (the MCP server also

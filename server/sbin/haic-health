@@ -1,0 +1,148 @@
+#!/bin/bash
+# haic-health – health check of a server managed by haic (read-only).
+#
+# Usage: haic-health check
+#
+# Output: one line per check, tab-separated: <status> <check> <detail>
+#   status: ok | warn | crit
+# Only what the server actually uses is checked (installed services,
+# existing certificates, sites, zones, databases).
+#
+# Thresholds: disk >85 % warn / >95 % crit; available RAM <10 % warn;
+# load >2×CPUs warn; certificates <21 days warn / <7 days crit; newest
+# database dump >36 h warn / >72 h crit.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-health: $*" >&2; exit 2; }
+
+[ $# -eq 1 ] && [ "$1" = check ] || die "usage: haic-health check"
+
+out() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+active() { systemctl is-active --quiet "$1" 2>/dev/null; }
+installed() { systemctl list-unit-files "$1.service" --no-legend 2>/dev/null | grep -q .; }
+days_until() { echo $(( ($(date -d "$1" +%s) - $(date +%s)) / 86400 )); }
+cert_level() { # <days>
+    if [ "$1" -lt 7 ]; then echo crit; elif [ "$1" -lt 21 ]; then echo warn; else echo ok; fi
+}
+
+# ---------------------------------------------------------------- system
+disk=$(df -P / | awk 'NR == 2 { gsub(/%/, "", $5); print $5 }')
+if [ "$disk" -gt 95 ]; then lvl=crit; elif [ "$disk" -gt 85 ]; then lvl=warn; else lvl=ok; fi
+out "$lvl" disk "/ ${disk}% used ($(df -Ph / | awk 'NR == 2 { print $4 }') free)"
+
+mem_total=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
+mem_avail=$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)
+mem_pct=$(( mem_avail * 100 / mem_total ))
+out "$([ "$mem_pct" -lt 10 ] && echo warn || echo ok)" memory "${mem_pct}% available ($((mem_avail / 1024)) MB)"
+
+cpus=$(nproc)
+load=$(cut -d' ' -f2 /proc/loadavg)        # 5-minute average
+out "$(awk -v l="$load" -v c="$cpus" 'BEGIN { print (l > 2 * c) ? "warn" : "ok" }')" load "${load} (5 min) on ${cpus} CPUs"
+
+if [ -e /run/reboot-required ]; then
+    out warn reboot "reboot required ($(tr '\n' ' ' < /run/reboot-required.pkgs 2>/dev/null | head -c 200))"
+else
+    out ok reboot "no reboot required"
+fi
+
+# ---------------------------------------------------------------- services
+for svc in nginx named mariadb fail2ban; do
+    installed "$svc" || continue
+    if active "$svc"; then out ok "service:$svc" active; else out crit "service:$svc" "$(systemctl is-active "$svc" 2>/dev/null || true)"; fi
+done
+for unit in /lib/systemd/system/php*-fpm.service; do
+    [ -e "$unit" ] || continue
+    svc=$(basename "$unit" .service)
+    if active "$svc"; then out ok "service:$svc" active; else out crit "service:$svc" "$(systemctl is-active "$svc" 2>/dev/null || true)"; fi
+done
+
+if command -v nginx >/dev/null; then
+    if msg=$(nginx -t 2>&1); then out ok config:nginx "nginx -t ok"; else out crit config:nginx "$(tail -n1 <<<"$msg")"; fi
+fi
+if command -v named-checkconf >/dev/null && installed named; then
+    if msg=$(named-checkconf -z 2>&1); then out ok config:named "named-checkconf ok"; else out crit config:named "$(grep -viE 'loaded serial' <<<"$msg" | tail -n1)"; fi
+fi
+for bin in /usr/sbin/php-fpm[0-9].[0-9]; do
+    [ -x "$bin" ] || continue
+    if msg=$("$bin" -t 2>&1); then out ok "config:$(basename "$bin")" "test ok"; else out crit "config:$(basename "$bin")" "$(tail -n1 <<<"$msg")"; fi
+done
+
+# ---------------------------------------------------------------- certificates
+have_certs=0
+for pem in /etc/letsencrypt/live/*/cert.pem; do
+    [ -e "$pem" ] || continue
+    have_certs=1
+    name=$(basename "$(dirname "$pem")")
+    end=$(openssl x509 -in "$pem" -noout -enddate | cut -d= -f2)
+    days=$(days_until "$end")
+    out "$(cert_level "$days")" "cert:$name" "expires in $days days ($(date -u -d "$end" +%Y-%m-%d))"
+done
+if [ "$have_certs" = 1 ]; then
+    if active certbot.timer; then out ok timer:certbot "renewal timer active"; else out crit timer:certbot "renewal timer not active"; fi
+fi
+
+# ---------------------------------------------------------------- sites
+for f in /var/lib/haic/web/*.env; do
+    [ -e "$f" ] || continue
+    site=$(basename "$f" .env)
+    cert=$(sed -n 's/^cert=//p' "$f")
+    if [ -n "$cert" ]; then
+        code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$site:443:127.0.0.1" "https://$site/" || echo 000)
+        served=$(echo | timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$site" 2>/dev/null \
+            | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true)
+        if [ -z "$served" ]; then
+            out warn "site:$site" "HTTPS $code, no certificate served"
+            continue
+        fi
+        days=$(days_until "$served")
+        lvl=$(cert_level "$days")
+        [[ $code =~ ^[23] ]] || lvl=warn
+        out "$lvl" "site:$site" "HTTPS $code, served certificate expires in $days days"
+    else
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$site:80:127.0.0.1" "http://$site/" || echo 000)
+        out "$([[ $code =~ ^[23] ]] && echo ok || echo warn)" "site:$site" "HTTP $code (no certificate)"
+    fi
+done
+
+# ---------------------------------------------------------------- DNS
+if [ -x /usr/local/sbin/haic-dns ] && [ -d /etc/bind/haic/zones.d ]; then
+    if [ -s /etc/bind/haic/secondaries ]; then
+        while read -r sec zone _ _ state; do
+            [ "$sec" != secondary ] || continue
+            [ "$zone" != catalog.haic ] || zone=catalog
+            out "$([ "$state" = ok ] && echo ok || echo warn)" "secondary:$sec:$zone" "$state"
+        done < <(/usr/local/sbin/haic-dns secondary-status 2>/dev/null || true)
+    fi
+    for f in /etc/bind/haic/zones.d/*.conf; do
+        [ -e "$f" ] || continue
+        zone=$(basename "$f" .conf)
+        state=$(/usr/local/sbin/haic-dns zone-delegation "$zone" 2>/dev/null | sed -n 's/^delegated=//p' || true)
+        out "$([ "$state" = yes ] && echo ok || echo warn)" "delegation:$zone" "${state:-unknown}"
+    done
+fi
+
+# ---------------------------------------------------------------- databases
+dbs=0
+for f in /var/lib/haic/db/*.env; do
+    [ -e "$f" ] || continue
+    dbs=1
+    name=$(basename "$f" .env)
+    newest=$(find /var/backups/haic/db -maxdepth 1 -name "$name-*.sql.gz" -printf '%T@\n' 2>/dev/null | sort -n | tail -n1)
+    if [ -z "$newest" ]; then
+        out warn "backup:$name" "no dump yet"
+        continue
+    fi
+    age=$(( ($(date +%s) - ${newest%.*}) / 3600 ))
+    if [ "$age" -gt 72 ]; then lvl=crit; elif [ "$age" -gt 36 ]; then lvl=warn; else lvl=ok; fi
+    out "$lvl" "backup:$name" "newest dump ${age} h old"
+done
+if [ "$dbs" = 1 ]; then
+    if active haic-db-backup.timer; then out ok timer:db-backup "nightly dump timer active"; else out warn timer:db-backup "nightly dump timer not active"; fi
+fi
+
+# ---------------------------------------------------------------- fail2ban
+if command -v fail2ban-client >/dev/null && active fail2ban; then
+    jails=$(fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p')
+    out ok fail2ban "jails: ${jails:-none}"
+fi
