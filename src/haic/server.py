@@ -22,7 +22,7 @@ Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
 dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
-site_add/tls/delete/php_limits/purge,
+site_add/tls/subdomains/delete/php_limits/purge,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban, account_create/delete, alerts_set/remove/test/summary;
 all others are read-only.
@@ -376,23 +376,42 @@ async def site_add(
     memory_mb: int | None = None,
     upload_mb: int | None = None,
     workers: int | None = None,
+    subdomains: bool = True,
 ) -> str:
     """Create a site: own system user and PHP-FPM pool (open_basedir),
-    /srv/www/<site>/{public,tmp,logs}, nginx vhost; checked with nginx -t /
+    /srv/www/<site>/{web,tmp,logs,private}, nginx vhost; checked with nginx -t /
     php-fpm -t and rolled back on failure. php: installed version ("8.4") or
-    "none" for a static site. aliases: further hostnames (www.example.cz,
-    *.example.cz). cert: certificate name (must cover all names) to enable
-    HTTPS with a redirect from HTTP; can be added later with site_tls.
+    "none" for a static site. The site and its aliases (www.example.cz) are
+    served from web/www/public. subdomains (default on): the site user
+    creates web/<name>/public over SFTP and <name>.<site> is served at once –
+    needs DNS for *.<site> and, with HTTPS, a certificate with *.<site>; an
+    alias *.<site> is not allowed then (subdomains=False for a catch-all).
+    cert: certificate name (must cover all names) to enable HTTPS with a
+    redirect from HTTP; can be added later with site_tls.
     PHP limits (default 256 MB memory, 64 MB upload, 10 workers) can be set
     here or later with site_php_limits."""
     args = ["site-add", site, php]
     if cert:
         args += ["--cert", cert]
+    if not subdomains:
+        args += ["--no-subdomains"]
     for flag, value in (("--memory", memory_mb), ("--upload", upload_mb), ("--workers", workers)):
         if value is not None:
             args += [flag, str(value)]
     args += aliases or []
     return _text(await _helper(server, "haic-web", *args))
+
+
+@write_tool(WRITE)
+async def site_subdomains(server: str, site: str, enabled: bool) -> str:
+    """Self-service subdomains of a site on/off: a folder web/<name>/public
+    (created by the site user over SFTP) serves <name>.<site> right away;
+    all subdomains share the site's PHP pool, limits and logs. Needs DNS for
+    *.<site> and, with HTTPS, a certificate with *.<site>. On a site of the
+    old layout (files in public/) this first moves public/ to web/www/public
+    – absolute paths in the application may need fixing; ask first. A
+    separate site <name>.<site> always wins over a folder."""
+    return _text(await _helper(server, "haic-web", "site-subdomains", site, "on" if enabled else "off"))
 
 
 @write_tool(WRITE)
@@ -414,7 +433,8 @@ async def sftp_setup(server: str) -> str:
     """One-time (idempotent) SFTP setup on a web server: group haic-sftp and
     an sshd drop-in (checked with sshd -t before reload) giving site users
     key-only, SFTP-only access chrooted to /srv/www/<site>, starting in
-    public/. Other SSH users are not affected."""
+    web/. Other SSH users are not affected. Run it again after
+    helpers_update to apply changes of the drop-in."""
     return _text(await _helper(server, "haic-web", "sftp-setup"))
 
 

@@ -16,9 +16,10 @@
 # A database belongs to one site; its user has the same name and all
 # privileges on that database only (user@localhost). The password is
 # generated on the server and never printed: it is written for the site to
-# /srv/www/<site>/private/db-<name>.env (0600, site user) – outside public/,
-# reachable over SFTP and readable by the site's PHP, e.g.
-#   $db = parse_ini_file(dirname(__DIR__) . '/private/db-<name>.env');
+# /srv/www/<site>/private/db-<name>.env (0600, site user) – outside the
+# document roots, reachable over SFTP and readable by the site's PHP (the pool
+# sets HAIC_PRIVATE, so it works from any subdomain), e.g.
+#   $db = parse_ini_file(getenv('HAIC_PRIVATE') . '/db-<name>.env');
 # Site and database must therefore be on the same server.
 #
 # del always dumps the database to /var/backups/haic/db first and stops if the

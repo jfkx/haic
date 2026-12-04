@@ -290,7 +290,8 @@ async def create(call: Call, topo: Topology, *, php: str = "8.4", database: str 
         if line is None:
             args = ["site-add", d, php] + (["--cert", d] if cert_ok else []) + [f"www.{d}"]
             await r.write(web, "haic-web", *args)
-            r.did("site", f"site {d} (+www, PHP {php}, {'HTTPS' if cert_ok else 'HTTP only'})")
+            r.did("site", f"site {d} (+www, PHP {php}, {'HTTPS' if cert_ok else 'HTTP only'}, "
+                          f"subdomains: web/<name>/public → <name>.{d})")
         elif cert_ok and _site_cert(line) != d:
             await r.write(web, "haic-web", "site-tls", d, d)
             r.did("site", f"site {d} exists – HTTPS enabled with certificate {d}")

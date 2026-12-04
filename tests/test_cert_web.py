@@ -6,6 +6,7 @@ command / rendered configuration without touching the system; under sudo
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -85,14 +86,14 @@ def test_site_add_php_http():
     assert "server_name example.cz www.example.cz;" in out
     assert "listen 443" not in out
     assert "fastcgi_pass unix:/run/php/haic-example.cz.sock;" in out
-    assert "root /srv/www/example.cz/public;" in out
+    assert "root /srv/www/example.cz/web/www/public;" in out
     assert "[example.cz]" in out
     assert f"user = {user}" in out
     assert "php_admin_value[open_basedir] = /srv/www/example.cz/" in out
 
 
 def test_site_add_tls_redirects():
-    out = ok("haic-web", "site-add", "example.cz", "8.4", "--cert", "example.cz", "*.example.cz")
+    out = ok("haic-web", "site-add", "example.cz", "8.4", "--cert", "example.cz", "--no-subdomains", "*.example.cz")
     assert "return 301 https://$host$request_uri;" in out
     assert "listen 443 ssl;" in out
     assert "ssl_certificate /etc/letsencrypt/live/example.cz/fullchain.pem;" in out
@@ -143,10 +144,50 @@ def test_site_user_is_stable():
 def test_wildcard_alias_is_not_globbed(tmp_path):
     (tmp_path / "x.example.cz").write_text("")
     res = subprocess.run(
-        [str(SBIN / "haic-web"), "site-add", "example.cz", "none", "*.example.cz"],
+        [str(SBIN / "haic-web"), "site-add", "example.cz", "none", "--no-subdomains", "*.example.cz"],
         capture_output=True, text=True, cwd=tmp_path, env={**os.environ, "HAIC_WEB_DRY_RUN": "1"},
     )
     assert "server_name example.cz *.example.cz;" in res.stdout
+
+
+def vhost_of(out: str) -> str:
+    return out.split("### vhost\n", 1)[1].split("### ", 1)[0]
+
+
+def test_site_add_subdomains_by_default():
+    out = vhost_of(ok("haic-web", "site-add", "example.cz", "8.4", "--cert", "example.cz", "www.example.cz"))
+    main, sub = out.split("# Subdomains:", 1)
+    assert "server_name example.cz www.example.cz;" in main
+    assert "root /srv/www/example.cz/web/www/public;" in main
+    regex = r'server_name "~^(?<haic_sub>[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)\.example\.cz$";'
+    assert sub.count(regex) == 2                           # HTTP redirect + HTTPS
+    assert "root /srv/www/example.cz/web/$haic_sub/public;" in sub
+    assert "fastcgi_pass unix:/run/php/haic-example.cz.sock;" in sub      # same pool
+    assert "ssl_certificate /etc/letsencrypt/live/example.cz/fullchain.pem;" in sub
+    for block in (main, sub):
+        assert "disable_symlinks if_not_owner from=/srv/www/example.cz;" in block
+        assert "access_log /var/log/nginx/example.cz.access.log haic;" in block
+
+
+def test_subdomain_regex_matches_single_labels_only():
+    out = vhost_of(ok("haic-web", "site-add", "example.cz", "none"))
+    pattern = re.search(r'server_name "~(.+)";', out).group(1).replace("(?<", "(?P<")
+    for host in ("portal.example.cz", "www.example.cz", "a.example.cz", "x-1.example.cz"):
+        assert re.match(pattern, host), host
+    for host in ("example.cz", "a.b.example.cz", "-a.example.cz", "a-.example.cz", "portalxexample.cz",
+                 "portal.example.cz.evil.cz", "Portal_x.example.cz", "a" * 64 + ".example.cz"):
+        assert not re.match(pattern, host), host
+
+
+def test_site_add_no_subdomains():
+    out = vhost_of(ok("haic-web", "site-add", "example.cz", "8.4", "--no-subdomains"))
+    assert "haic_sub" not in out and "# Subdomains" not in out
+    assert "root /srv/www/example.cz/web/www/public;" in out
+
+
+def test_pool_exports_private_dir():
+    out = ok("haic-web", "site-add", "example.cz", "8.4")
+    assert "env[HAIC_PRIVATE] = /srv/www/example.cz/private" in out
 
 
 @pytest.mark.parametrize(
@@ -171,6 +212,12 @@ def test_wildcard_alias_is_not_globbed(tmp_path):
         ("site-add", "example.cz", "8.4", "--workers", "0"),
         ("site-add", "example.cz", "8.4", "--upload", "1G"),
         ("site-add", "example.cz", "8.4", "--upload"),
+        ("site-add", "example.cz", "8.4", "*.example.cz"),          # shadows the subdomains
+        ("site-add", "example.cz", "8.4", "--subdomains"),
+        ("site-subdomains", "example.cz"),
+        ("site-subdomains", "example.cz", "yes"),
+        ("site-subdomains", "example.cz", "on", "x"),
+        ("site-subdomains", "../etc", "on"),
         ("site-php", "example.cz"),
         ("site-php", "example.cz", "memory"),
         ("site-php", "example.cz", "memory=abc"),
@@ -216,7 +263,7 @@ def test_sftp_setup_dropin():
     out = ok("haic-web", "sftp-setup")
     assert "Match Group haic-sftp" in out
     assert "ChrootDirectory %h" in out
-    assert "ForceCommand internal-sftp -d /public -u 0027" in out
+    assert "ForceCommand internal-sftp -d /web -u 0027" in out
     assert "AuthorizedKeysFile /etc/ssh/haic-sftp-keys/%u" in out
     assert "PasswordAuthentication no" in out
     assert out.rstrip().endswith("Match all")

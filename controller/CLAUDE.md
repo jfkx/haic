@@ -133,16 +133,26 @@ are secrets: never repeat them, never write them into the notes;
 
 1. `web_setup` once: Debian default site off, unknown hosts dropped.
 2. `site_add` – own user and PHP-FPM pool per site, files in
-   `/srv/www/<site>/{public,tmp,logs}`. `site_tls` enables HTTPS with a
+   `/srv/www/<site>/{web,tmp,logs,private}`; the site and its aliases are
+   served from `web/www/public`. `site_tls` enables HTTPS with a
    certificate that covers all names (HTTP then redirects).
 3. Open ports 80/443 (`firewall_allow http` / `https`) only after a site is
    ready and with the user's confirmation.
 4. PHP limits per site (`site_php_limits`: memory, upload, workers; defaults
    256 MB / 64 MB / 10). Mind the server's RAM: workers × memory of all
    sites should not exceed it by far.
+- Subdomains are self-service (on by default, `site_subdomains`): the user
+  creates `web/<name>/public` over SFTP and `<name>.<site>` works at once –
+  no admin step, no reload. Requires DNS `*.<site>` (an account's zone has
+  `*` A) and for HTTPS a certificate with `*.<site>` (accounts get one).
+  Subdomains share the site's PHP pool, limits and logs (the access log
+  records the host). `site_show` lists which folder serves which hostname.
+  A separate site `<name>.<site>` (own user, pool, SFTP) wins over a folder.
+  Older sites (files in `public/`) are converted by `site_subdomains
+  enabled=true` – it moves `public/` to `web/www/public`, ask first.
 - Content: SFTP per site (`sftp_setup` once, then `sftp_key_add` with the
   user's public key) – key-only, SFTP-only, chrooted to the site, starting in
-  `public/`. The user connects as the site user shown by `sftp_key_list`.
+  `web/`. The user connects as the site user shown by `sftp_key_list`.
 - Logs: `tail_log` with `nginx:<site>.access.log`, `nginx:<site>.error.log`,
   `site-php:<site>`. Rotation: nginx logs by Debian's
   `/etc/logrotate.d/nginx` (daily, 14 days); site logs in
@@ -162,8 +172,8 @@ are secrets: never repeat them, never write them into the notes;
    nightly dumps (14 days) by a timer on the server.
 2. `db_add <site> <name>` – database + user of the same name. The password
    is never shown to you or the user in chat: it is in
-   `/srv/www/<site>/private/db-<name>.env` (SFTP, readable by the site's PHP:
-   `parse_ini_file(dirname(__DIR__) . '/private/db-<name>.env')` from public/).
+   `/srv/www/<site>/private/db-<name>.env` (SFTP, readable by the site's PHP
+   from any subdomain: `parse_ini_file(getenv('HAIC_PRIVATE') . '/db-<name>.env')`).
 3. `db_delete` dumps first and drops only if the dump succeeded – only after
    explicit confirmation. `db_backup` / `db_backups` for manual dumps.
 4. `db_restore <name> <file>` recreates a database from one of its dumps;
