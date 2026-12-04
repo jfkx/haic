@@ -46,6 +46,12 @@ fi
 if [ "${HAIC_REMOTE_CONTROL:-0}" = 1 ] && [ "${1:-}" = sleep ]; then
     cd "$workdir"
     echo "haic: starting Remote Control as haic-${HAIC_INSTANCE:-default}"
+    # Remote Control asks once "Enable Remote Control? (y/n)" and waits; the
+    # answer is kept in ~/.claude.json (home volume). There is no flag for it.
+    if ! grep -q '"remoteDialogSeen": *true' "$HOME/.claude.json" 2>/dev/null; then
+        echo "haic: first start – answer the Remote Control question once:" \
+             "docker attach haic-${HAIC_INSTANCE:-default}, press y + Enter, detach with Ctrl-P Ctrl-Q" >&2
+    fi
     exec /opt/claude/.local/bin/claude remote-control --name "haic-${HAIC_INSTANCE:-default}"
 fi
 
