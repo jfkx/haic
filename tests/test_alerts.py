@@ -59,13 +59,49 @@ def test_daily_summary(tmp_path):
     res = h(tmp_path, "alerts-summary", "on", "06:45")
     assert res.returncode == 0 and "daily_summary=06:45" in res.stdout
     f = tmp_path / "input"
-    f.write_text("ok\tdisk\t50% used\nok\tcert:a.cz\texpires in 80 days\nwarn\tbackup:shop\t40 h old\n")
+    f.write_text(
+        "ok\tdisk\t50% used\n"
+        "ok\tcert:a.cz\texpires in 80 days (2027-02-20)\n"
+        "ok\tcert:b.cz\texpires in 30 days (2027-01-01)\n"
+        "ok\tsite:a.cz\tHTTPS 200\n"
+        "ok\tbackup:blog\tnewest dump 5 h old\n"
+        "warn\tbackup:shop\tnewest dump 40 h old\n"
+    )
     out = h(tmp_path, "summary", input_file=f).stdout
-    assert "daily summary – 1 warn" in out and "Checks: 2 ok, 1 warn, 0 crit" in out
-    assert "Certificates:\n  a.cz: expires in 80 days" in out and "Database dumps:\n  shop: 40 h old" in out
+    assert "daily summary – 1 warn" in out and "Checks: 5 ok, 1 warn, 0 crit" in out
+    assert "🟠 backup:shop – newest dump 40 h old" in out
+    # domains are only counted, problems are listed at the top
+    assert "Certificates: 2 – all valid, nearest expiry in 30 days (b.cz)" in out
+    assert "Sites: 1 – all ok" in out and "Database dumps: 2 – 1 with problems (see above)" in out
+    assert "DNS zones" not in out and "a.cz: " not in out
     data = json.loads(out.split("=== discord json\n", 1)[1].splitlines()[0])
     assert data["content"].startswith("**haic ")
     assert "daily_summary=off" in h(tmp_path, "alerts-summary", "off").stdout
+
+
+def test_summary_actions(tmp_path):
+    h(tmp_path, "alerts-set", "ntfy", "https://ntfy.sh/haic-test-topic")
+    f = tmp_path / "input"
+    f.write_text("ok\tdisk\t50% used\n")
+    acts = tmp_path / "actions"
+    acts.write_text(
+        "-- Boot 0123 --\n"
+        "2026-12-04T01:58:12+01:00 owl haic[1234]: haic-update installed "
+        "8fe452cb03fa096013f36055751700acc0411c1e (by haic)\n"
+        + "".join(f"2026-12-04T02:{i:02d}:00+01:00 owl haic: haic-dns add x{i} (by haic)\n" for i in range(11))
+    )
+    env = {**os.environ, "HAIC_HEALTH_STATE_DIR": str(tmp_path), "HAIC_HEALTH_INPUT": str(f),
+           "HAIC_HEALTH_ACTIONS": str(acts)}
+    out = subprocess.run([str(H), "summary"], capture_output=True, text=True, env=env).stdout
+    assert "haic changes in 24 h: 12" in out and "• … 2 earlier" in out
+    assert "• 02:10 haic-dns add x10" in out and "(by " not in out and "Boot" not in out
+    acts.write_text("2026-12-04T01:58:12+01:00 owl haic: haic-update installed "
+                    "8fe452cb03fa096013f36055751700acc0411c1e (by haic)\n")
+    out = subprocess.run([str(H), "summary"], capture_output=True, text=True, env=env).stdout
+    assert "• 01:58 haic-update installed 8fe452c\n" in out
+    acts.write_text("")
+    out = subprocess.run([str(H), "summary"], capture_output=True, text=True, env=env).stdout
+    assert "haic changes in 24 h: none" in out
 
 
 def test_summary_needs_channel(tmp_path):

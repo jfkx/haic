@@ -685,7 +685,9 @@ async def alerts_remove(server: str, channel: str) -> str:
 async def alerts_summary(server: str, enabled: bool, time: str = "07:30") -> str:
     """Daily summary from a server to its alert channels, sent every day even
     when all is fine (enabled=True; time HH:MM in the server's time zone):
-    check counts and problems, certificates, sites, database dumps, system
+    check counts and problems; counts of certificates (with the nearest
+    expiry), sites, DNS zones and database dumps (individual names only when
+    they have a problem); system
     (disk, RAM, load, uptime, pending/security updates, reboot), fail2ban bans
     in 24 h, haic changes in 24 h. Needs an alert channel (alerts_set)."""
     args = ["alerts-summary", "on", time] if enabled else ["alerts-summary", "off"]
