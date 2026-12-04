@@ -24,7 +24,7 @@ Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_ad
 dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
 site_add/tls/delete/php_limits/purge,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
-guard_setup/unban, account_create/delete, alerts_set/remove/test;
+guard_setup/unban, account_create/delete, alerts_set/remove/test/summary;
 all others are read-only.
 """
 
@@ -679,6 +679,17 @@ async def alerts_remove(server: str, channel: str) -> str:
     """Remove an alert channel (ntfy or discord); with no channel left the
     hourly timer is stopped."""
     return _text(await _helper(server, "haic-health", "alerts-remove", channel))
+
+
+@write_tool(WRITE)
+async def alerts_summary(server: str, enabled: bool, time: str = "07:30") -> str:
+    """Daily summary from a server to its alert channels, sent every day even
+    when all is fine (enabled=True; time HH:MM in the server's time zone):
+    check counts and problems, certificates, sites, database dumps, system
+    (disk, RAM, load, uptime, pending/security updates, reboot), fail2ban bans
+    in 24 h, haic changes in 24 h. Needs an alert channel (alerts_set)."""
+    args = ["alerts-summary", "on", time] if enabled else ["alerts-summary", "off"]
+    return _text(await _helper(server, "haic-health", *args))
 
 
 @write_tool(WRITE)
