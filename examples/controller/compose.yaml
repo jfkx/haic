@@ -12,6 +12,8 @@
 #   docker compose exec haic claude          work with the instance
 #
 # Updating haic: docker compose build --pull --no-cache && docker compose up -d
+# (this file is not part of the image – compare it with the template now and
+# then; container options belong in .env)
 services:
   haic:
     build:
@@ -27,10 +29,12 @@ services:
     init: true
     stdin_open: true
     tty: true
+    # .env is used twice: compose reads it for the ${...} above, and env_file
+    # passes all of it into the container, so new options need no change here.
+    # `environment` wins over env_file – these are fixed by the container layout.
+    env_file: .env
     environment:
-      HAIC_INSTANCE: ${HAIC_INSTANCE}
       HAIC_CONFIG: /etc/haic
-      HAIC_REMOTE_CONTROL: ${HAIC_REMOTE_CONTROL:-0}
     volumes:
       - ./home:/home/haic
       - ./config:/etc/haic
