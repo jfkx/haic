@@ -5,8 +5,9 @@
 #   haic-web setup
 #   haic-web site-list
 #   haic-web site-show <site>
-#   haic-web site-add <site> <php-version|none> [--cert <cert-name>]
+#   haic-web site-add <site> <php-version|none> [--cert <cert-name>] [--no-subdomains]
 #                     [--memory <MB>] [--upload <MB>] [--workers <N>] [<alias>...]
+#   haic-web site-subdomains <site> on|off
 #   haic-web site-php <site> [version=<X.Y|none>] [memory=<MB>] [upload=<MB>] [workers=<N>]
 #   haic-web site-tls <site> <cert-name|off>
 #   haic-web site-del <site>
@@ -23,14 +24,27 @@
 # (8.4) or "none" for a static site.
 #
 # Each site gets its own system user and PHP-FPM pool (open_basedir to its
-# directory), files in /srv/www/<site>/{public,tmp,logs,private}; private/ is
-# not served by nginx (e.g. database credentials from haic-db). nginx and PHP-FPM
+# directory), files in /srv/www/<site>/{web,tmp,logs,private}; private/ is
+# not served by nginx (e.g. database credentials from haic-db; PHP finds it as
+# getenv('HAIC_PRIVATE')). nginx and PHP-FPM
 # configuration is rendered from a state file (/var/lib/haic/web/<site>.env);
 # every change is checked with nginx -t / php-fpm -t and rolled back on
 # failure. site-del removes the configuration only – files and the user stay.
 # site-leftovers lists such directories of deleted sites; site-purge archives
 # one (tar.gz in /var/backups/haic/web, verified) and only then removes the
 # directory and the site user.
+#
+# Layout and subdomains: web/www/public is the document root of the site and
+# its aliases. With subdomains on (the default for new sites), the site user
+# creates web/<name>/public (over SFTP) and <name>.<site> is served from it
+# right away – one nginx regex server block, no reload, no watcher. Only
+# folder names that are valid DNS labels are served; symlinks to files of
+# other owners are refused (disable_symlinks). All subdomains share the
+# site's PHP pool, limits and logs (the access log records the host). HTTPS
+# for subdomains needs a certificate with *.<site>; an alias *.<site> would
+# shadow them and is refused. A separate site <name>.<site> wins over the
+# folder. Sites created before (layout "classic", files in public/) are
+# converted by site-subdomains on: public/ moves to web/www/public.
 #
 # PHP limits per site (defaults 256 MB memory, 64 MB upload, 10 workers):
 # memory = memory_limit, upload = upload_max_filesize (post_max_size and
@@ -88,6 +102,9 @@ FINGERPRINT_RE='^SHA256:[A-Za-z0-9+/]{43}$'
 DEFAULT_MEMORY=256
 DEFAULT_UPLOAD=64
 DEFAULT_WORKERS=10
+# nginx access log format: combined + the host (subdomains share one log).
+# The host goes last so that fail2ban's prefix-anchored filters still match.
+LOG_FORMAT_LINE='log_format haic '"'"'$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" "$host"'"'"';'
 
 # <name> <value> – sets REPLY or dies
 check_limit() {
@@ -149,6 +166,7 @@ pm.max_requests = 500
 
 chdir = /
 php_admin_value[open_basedir] = $dir/
+env[HAIC_PRIVATE] = $dir/private
 php_admin_value[upload_tmp_dir] = $dir/tmp
 php_admin_value[session.save_path] = $dir/tmp
 php_admin_value[sys_temp_dir] = $dir/tmp
@@ -193,11 +211,15 @@ EOF
 EOF
 }
 
-render_vhost() { # <site> <php> <cert|-> <names> <upload MB>
-    local site=$1 php=$2 cert=$3 names=$4 upload=$5 dir="$SITES_ROOT/$1"
+site_root() { # <site> <layout> – document root of the site and its aliases
+    if [ "$2" = web ]; then printf '%s/%s/web/www/public' "$SITES_ROOT" "$1"; else printf '%s/%s/public' "$SITES_ROOT" "$1"; fi
+}
+
+render_server() { # <site> <php> <cert|-> <server_name> <root> <upload MB>
+    local site=$1 php=$2 cert=$3 names=$4 root=$5 upload=$6 dir="$SITES_ROOT/$1" fmt=""
     local index="index.html"
     [ "$php" = none ] || index="index.php index.html"
-    echo "# Managed by haic-web – do not edit by hand."
+    if [ "$dry_run" = 1 ] || grep -qs '^log_format haic ' "$NGINX_GLOBAL"; then fmt=" haic"; fi
     if [ "$cert" = - ]; then
         cat <<EOF
 server {
@@ -226,15 +248,30 @@ EOF
     fi
     cat <<EOF
 
-    root $dir/public;
+    root $root;
     index $index;
-    access_log /var/log/nginx/$site.access.log;
+    access_log /var/log/nginx/$site.access.log$fmt;
     error_log /var/log/nginx/$site.error.log;
     client_max_body_size $((upload + 8))m;
+    # A symlink is followed only to files of its own owner (the site user).
+    disable_symlinks if_not_owner from=$dir;
 
 EOF
     render_locations "$site" "$php"
     echo "}"
+}
+
+render_vhost() { # <site> <php> <cert|-> <names> <upload MB> <layout> <subdomains on|off>
+    local site=$1 php=$2 cert=$3 names=$4 upload=$5 layout=$6 subdomains=$7 esc
+    echo "# Managed by haic-web – do not edit by hand."
+    render_server "$site" "$php" "$cert" "$names" "$(site_root "$site" "$layout")" "$upload"
+    if [ "$subdomains" = on ]; then
+        esc=$(sed 's/\./\\./g' <<<"$site")
+        echo
+        echo "# Subdomains: web/<name>/public (created by the site user) serves <name>.$site."
+        render_server "$site" "$php" "$cert" "\"~^(?<haic_sub>$LABEL)\\.$esc\$\"" \
+            "$SITES_ROOT/$site/web/\$haic_sub/public" "$upload"
+    fi
 }
 
 render_sshd_dropin() {
@@ -249,10 +286,11 @@ Match Group $TUNNEL_GROUP
     PermitOpen 127.0.0.1:3306 localhost:3306
     PermitListen none
 
-# SFTP-only access for haic-web site users, chrooted to /srv/www/<site>.
+# SFTP-only access for haic-web site users, chrooted to /srv/www/<site>,
+# starting in web/ (sites of the classic layout start in the chroot root).
 Match Group $SFTP_GROUP
     ChrootDirectory %h
-    ForceCommand internal-sftp -d /public -u 0027
+    ForceCommand internal-sftp -d /web -u 0027
     AuthorizedKeysFile $SFTP_KEYS/%u
     PasswordAuthentication no
     KbdInteractiveAuthentication no
@@ -300,18 +338,46 @@ require_php() { # <version>
 }
 
 # Site directory layout; the site root is root-owned so that it can be an
-# SFTP chroot. Also migrates sites created before SFTP support.
-site_dirs() { # <site> <user>
+# SFTP chroot. Also migrates sites created before SFTP support. web/ and the
+# folders in it are setgid www-data, so folders the user creates inherit it.
+site_dirs() { # <site> <user> <layout web|classic>
     install -d -o root -g root -m 755 "$SITES_ROOT/$1"
     chown root:root "$SITES_ROOT/$1"
     chmod 755 "$SITES_ROOT/$1"
     chmod g-s "$SITES_ROOT/$1"
-    install -d -o "$2" -g www-data -m 2750 "$SITES_ROOT/$1/public"
+    if [ "$3" = web ]; then
+        install -d -o "$2" -g www-data -m 2750 "$SITES_ROOT/$1/web" "$SITES_ROOT/$1/web/www" "$SITES_ROOT/$1/web/www/public"
+    else
+        install -d -o "$2" -g www-data -m 2750 "$SITES_ROOT/$1/public"
+    fi
     install -d -o "$2" -g "$2" -m 700 "$SITES_ROOT/$1/tmp" "$SITES_ROOT/$1/logs" "$SITES_ROOT/$1/private"
 }
 
 state_get() { # <site> <key>
     sed -n "s/^$2=//p" "$STATE_DIR/$1.env"
+}
+
+state_set() { # <site> <key> <value>
+    sed -i "/^$2=/d" "$STATE_DIR/$1.env"
+    printf '%s=%s\n' "$2" "$3" >> "$STATE_DIR/$1.env"
+}
+
+site_layout() { local v; v=$(state_get "$1" layout); echo "${v:-classic}"; }
+site_subdomains() { local v; v=$(state_get "$1" subdomains); echo "${v:-off}"; }
+
+# A wildcard alias *.<site> (of any site) wins over the subdomain regex.
+check_no_wildcard_alias() { # <site>
+    local f
+    for f in "$STATE_DIR"/*.env; do
+        [ -e "$f" ] || continue
+        if grep '^aliases=' "$f" | cut -d= -f2- | tr ' ' '\n' | grep -qxF "*.$1"; then
+            fail "*.$1 is an alias of site $(basename "$f" .env) – it would shadow the subdomains; remove it first"
+        fi
+    done
+}
+
+check_wildcard_cert() { # <cert> <site>
+    ( check_cert "$1" "*.$2" ) || fail "subdomains need a certificate with *.$2 (haic-cert), or turn subdomains off"
 }
 
 lock() {
@@ -353,6 +419,9 @@ apply_site() { # <site>
     aliases=$(state_get "$site" aliases)
     names="$site${aliases:+ $aliases}"
     [ -n "$cert" ] || cert=-
+    local layout subdomains
+    layout=$(site_layout "$site")
+    subdomains=$(site_subdomains "$site")
 
     local vhost="$NGINX_AVAILABLE/haic-$site.conf" link="$NGINX_ENABLED/haic-$site.conf"
     local pool="" old_php
@@ -366,7 +435,7 @@ apply_site() { # <site>
     backup_file "$vhost"
     [ -n "$pool" ] && backup_file "$pool"
 
-    render_vhost "$site" "$php" "$cert" "$names" "$upload" > "$tmpdir/vhost.new"
+    render_vhost "$site" "$php" "$cert" "$names" "$upload" "$layout" "$subdomains" > "$tmpdir/vhost.new"
     install -o root -g root -m 644 "$tmpdir/vhost.new" "$vhost"
     ln -sfn "$vhost" "$link"
     if [ -n "$pool" ]; then
@@ -438,6 +507,10 @@ ssl_session_cache shared:haic_ssl:10m;
 ssl_session_timeout 1d;
 ssl_session_tickets off;
 
+EOF
+    printf '%s\n' "$LOG_FORMAT_LINE" >> "$tmp"
+    cat >> "$tmp" <<'EOF'
+
 # Requests for unknown hosts are dropped (no default website).
 server {
     listen 80 default_server;
@@ -478,13 +551,16 @@ EOF
     [ -z "$old_global" ] || rm -f "$old_global"
     [ "$changed" = 0 ] || systemctl reload nginx
 
-    # Files managed per site that newer versions add (e.g. logrotate) are
-    # created for existing sites too.
+    # Existing sites are re-rendered, so they get what newer versions add
+    # (logrotate, log format, symlink protection); each one is checked and
+    # rolled back on its own.
     local f site
     for f in "$STATE_DIR"/*.env; do
         [ -e "$f" ] || continue
         site=$(basename "$f" .env)
-        apply_logrotate "$site" "$(state_get "$site" user)"
+        if ! apply_site "$site"; then
+            echo "warning: site $site could not be updated, previous configuration kept" >&2
+        fi
     done
     echo "nginx: haic defaults active (unknown hosts dropped), sites: $(find "$STATE_DIR" -name '*.env' | wc -l)"
 }
@@ -495,11 +571,12 @@ cmd_site_list() {
     for f in "$STATE_DIR"/*.env; do
         [ -e "$f" ] || continue
         site=$(basename "$f" .env)
-        printf '%s php=%s memory=%sM upload=%sM workers=%s cert=%s aliases=%s\n' "$site" \
+        printf '%s php=%s memory=%sM upload=%sM workers=%s layout=%s subdomains=%s cert=%s aliases=%s\n' "$site" \
             "$(state_get "$site" php)" \
             "$(v=$(state_get "$site" php_memory); echo "${v:-$DEFAULT_MEMORY}")" \
             "$(v=$(state_get "$site" php_upload); echo "${v:-$DEFAULT_UPLOAD}")" \
             "$(v=$(state_get "$site" php_workers); echo "${v:-$DEFAULT_WORKERS}")" \
+            "$(site_layout "$site")" "$(site_subdomains "$site")" \
             "$(state_get "$site" cert)" "$(state_get "$site" aliases)"
     done
 }
@@ -520,8 +597,14 @@ cmd_site_show() {
     fi
     echo "### $SITES_ROOT/$site"
     ls -la "$SITES_ROOT/$site"
-    echo "### $SITES_ROOT/$site/public (first 50 entries)"
-    ls -la "$SITES_ROOT/$site/public" | head -n 51
+    local root
+    root=$(site_root "$site" "$(site_layout "$site")")
+    echo "### $root (first 50 entries)"
+    ls -la "$root" | head -n 51
+    if [ "$(site_layout "$site")" = web ]; then
+        echo "### hostnames (web/<folder>, subdomains $(site_subdomains "$site"))"
+        show_hostnames "$site"
+    fi
     local user
     user=$(state_get "$site" user)
     echo "### $LOGROTATE_DIR/haic-site-$site"
@@ -534,10 +617,34 @@ cmd_site_show() {
     fi
 }
 
+show_hostnames() { # <site> – which folder in web/ serves which hostname
+    local site=$1 d name state
+    for d in "$SITES_ROOT/$site/web"/*; do
+        [ -e "$d" ] || [ -L "$d" ] || continue
+        name=$(basename "$d")
+        if [ "$name" = www ]; then
+            state="$site $(state_get "$site" aliases)"
+        elif [ -L "$d" ] || [ ! -d "$d" ]; then
+            state="not served (not a folder)"
+        elif ! [[ $name =~ ^$LABEL$ ]]; then
+            state="not served (not a valid hostname label)"
+        elif [ "$(site_subdomains "$site")" != on ]; then
+            state="not served (subdomains off)"
+        elif [ -f "$STATE_DIR/$name.$site.env" ]; then
+            state="not served – $name.$site is a separate site"
+        elif [ ! -d "$d/public" ]; then
+            state="not served yet (no public/ folder)"
+        else
+            state="$name.$site"
+        fi
+        printf '%s -> %s\n' "$name" "${state% }"
+    done
+}
+
 cmd_site_add() {
-    [ $# -ge 2 ] || die "usage: haic-web site-add <site> <php-version|none> [--cert <cert-name>] [<alias>...]"
+    [ $# -ge 2 ] || die "usage: haic-web site-add <site> <php-version|none> [--cert <cert-name>] [--no-subdomains] [<alias>...]"
     norm_site "$1"
-    local site=$REPLY php=$2 cert="" aliases=()
+    local site=$REPLY php=$2 cert="" aliases=() subdomains=on
     local memory=$DEFAULT_MEMORY upload=$DEFAULT_UPLOAD workers=$DEFAULT_WORKERS
     shift 2
     [[ $php == none || $php =~ $PHP_RE ]] || die "invalid PHP version: $php (e.g. 8.4 or none)"
@@ -547,6 +654,9 @@ cmd_site_add() {
             cert=$(lower "$2")
             valid_cert_name "$cert" || die "invalid certificate name: $2"
             shift 2
+        elif [ "$1" = --no-subdomains ]; then
+            subdomains=off
+            shift
         elif [[ $1 == --memory || $1 == --upload || $1 == --workers ]]; then
             [ $# -ge 2 ] || die "$1 needs a value"
             check_limit "${1#--}" "$2"
@@ -560,6 +670,12 @@ cmd_site_add() {
         fi
     done
     [ ${#aliases[@]} -le 20 ] || die "too many aliases (max 20)"
+    if [ "$subdomains" = on ]; then
+        local a
+        for a in "${aliases[@]}"; do
+            [ "$a" != "*.$site" ] || die "alias *.$site would shadow the subdomains – use --no-subdomains for a catch-all alias"
+        done
+    fi
     local user names all_names=("$site" "${aliases[@]}")
     user=$(site_user "$site")
     names="${all_names[*]}"
@@ -567,7 +683,7 @@ cmd_site_add() {
     if [ "$dry_run" = 1 ]; then
         echo "### user $user"
         echo "### vhost"
-        render_vhost "$site" "$php" "${cert:--}" "$names" "$upload"
+        render_vhost "$site" "$php" "${cert:--}" "$names" "$upload" web "$subdomains"
         if [ "$php" != none ]; then
             echo "### pool"
             render_pool "$site" "$user" "$php" "$memory" "$upload" "$workers"
@@ -589,24 +705,36 @@ cmd_site_add() {
             if grep -E "^(site|aliases)=" "$f" | cut -d= -f2- | tr ' ' '\n' | grep -qxF "$n"; then
                 fail "$n is already used by site $(basename "$f" .env)"
             fi
+            # a wildcard alias of a site with subdomains would shadow them
+            if [[ $n == \*.* ]] && [ "$(basename "$f" .env)" = "${n#\*.}" ] && grep -qx 'subdomains=on' "$f"; then
+                fail "$n would shadow the subdomains of site ${n#\*.}"
+            fi
         done
     done
+    [ "$subdomains" = off ] || check_no_wildcard_alias "$site"
     [ -z "$cert" ] || check_cert "$cert" "${all_names[@]}"
+    [ -z "$cert" ] || [ "$subdomains" = off ] || check_wildcard_cert "$cert" "$site"
 
     if ! id "$user" >/dev/null 2>&1; then
         useradd --system --no-create-home --home-dir "$SITES_ROOT/$site" \
             --shell /usr/sbin/nologin --comment "haic site $site" "$user"
     fi
-    site_dirs "$site" "$user"
-    if [ -z "$(ls -A "$SITES_ROOT/$site/public")" ]; then
-        printf '<!doctype html><title>%s</title><p>%s is ready.</p>\n' "$site" "$site" \
-            > "$SITES_ROOT/$site/public/index.html"
-        chown "$user:www-data" "$SITES_ROOT/$site/public/index.html"
-        chmod 640 "$SITES_ROOT/$site/public/index.html"
+    # A leftover directory of the classic layout keeps that layout (files stay).
+    local layout=web root
+    if [ -d "$SITES_ROOT/$site/public" ] && [ ! -e "$SITES_ROOT/$site/web" ]; then
+        layout=classic
+        [ "$subdomains" = off ] || fail "$SITES_ROOT/$site has the classic layout (public/) – add it with --no-subdomains, then site-subdomains on converts it"
+    fi
+    site_dirs "$site" "$user" "$layout"
+    root=$(site_root "$site" "$layout")
+    if [ -z "$(ls -A "$root")" ]; then
+        printf '<!doctype html><title>%s</title><p>%s is ready.</p>\n' "$site" "$site" > "$root/index.html"
+        chown "$user:www-data" "$root/index.html"
+        chmod 640 "$root/index.html"
     fi
 
-    printf 'site=%s\nuser=%s\nphp=%s\naliases=%s\ncert=%s\nphp_memory=%s\nphp_upload=%s\nphp_workers=%s\n' \
-        "$site" "$user" "$php" "${aliases[*]}" "$cert" "$memory" "$upload" "$workers" > "$STATE_DIR/$site.env"
+    printf 'site=%s\nuser=%s\nphp=%s\naliases=%s\ncert=%s\nphp_memory=%s\nphp_upload=%s\nphp_workers=%s\nlayout=%s\nsubdomains=%s\n' \
+        "$site" "$user" "$php" "${aliases[*]}" "$cert" "$memory" "$upload" "$workers" "$layout" "$subdomains" > "$STATE_DIR/$site.env"
     if ! apply_site "$site"; then
         rm -f "$STATE_DIR/$site.env"
         fail "configuration check failed, site $site not added (files and user kept)"
@@ -615,8 +743,9 @@ cmd_site_add() {
     if [ -f /etc/fail2ban/jail.d/haic.conf ]; then
         fail2ban-client reload >/dev/null 2>&1 || true
     fi
-    echo "site $site added (user $user, php $php${cert:+, certificate $cert})"
-    echo "root: $SITES_ROOT/$site/public"
+    echo "site $site added (user $user, php $php${cert:+, certificate $cert}, subdomains $subdomains)"
+    echo "root: $root"
+    [ "$subdomains" = off ] || echo "subdomains: a folder $SITES_ROOT/$site/web/<name>/public serves <name>.$site"
 }
 
 cmd_site_tls() {
@@ -636,6 +765,7 @@ cmd_site_tls() {
         cert=""
     else
         check_cert "$cert" "$site" "${alias_list[@]}"
+        [ "$(site_subdomains "$site")" = off ] || check_wildcard_cert "$cert" "$site"
     fi
     sed -i "s/^cert=.*/cert=$cert/" "$STATE_DIR/$site.env"
     if ! apply_site "$site"; then
@@ -685,6 +815,53 @@ cmd_site_php() {
     fi
     rm -f "$old"
     echo "site $site: PHP $(state_get "$site" php), memory $(state_get "$site" php_memory)M, upload $(state_get "$site" php_upload)M, workers $(state_get "$site" php_workers)"
+}
+
+cmd_site_subdomains() {
+    [ $# -eq 2 ] || die "usage: haic-web site-subdomains <site> on|off"
+    norm_site "$1"
+    local site=$REPLY want=$2
+    case "$want" in on|off) ;; *) die "expected on or off: $want" ;; esac
+    [ "$dry_run" = 0 ] || die "site-subdomains has no dry run"
+    require_tools
+    lock
+    require_site "$site"
+    local f="$STATE_DIR/$site.env" dir="$SITES_ROOT/$site" user cert layout old moved=0
+    user=$(state_get "$site" user)
+    layout=$(site_layout "$site")
+    if [ "$(site_subdomains "$site")" = "$want" ]; then
+        echo "site $site: subdomains already $want"
+        return 0
+    fi
+    if [ "$want" = on ]; then
+        check_no_wildcard_alias "$site"
+        cert=$(state_get "$site" cert)
+        [ -z "$cert" ] || check_wildcard_cert "$cert" "$site"
+    fi
+    old=$(mktemp)
+    cp -p "$f" "$old"
+    if [ "$want" = on ] && [ "$layout" = classic ]; then
+        [ ! -e "$dir/web" ] && [ ! -L "$dir/web" ] || fail "$dir/web already exists – cannot convert the layout"
+        [ -d "$dir/public" ] && [ ! -L "$dir/public" ] || fail "$dir/public is missing – cannot convert the layout"
+        install -d -o "$user" -g www-data -m 2750 "$dir/web" "$dir/web/www"
+        mv "$dir/public" "$dir/web/www/public"
+        moved=1
+        state_set "$site" layout web
+    fi
+    state_set "$site" subdomains "$want"
+    if ! apply_site "$site"; then
+        cp -p "$old" "$f"
+        rm -f "$old"
+        if [ "$moved" = 1 ]; then
+            mv "$dir/web/www/public" "$dir/public"
+            rmdir "$dir/web/www" "$dir/web" 2>/dev/null || true
+        fi
+        fail "configuration check failed, subdomains of $site unchanged"
+    fi
+    rm -f "$old"
+    [ "$moved" = 0 ] || echo "layout converted: $dir/public -> $dir/web/www/public (SFTP now starts in web/)"
+    echo "site $site: subdomains $want"
+    [ "$want" = off ] || echo "a folder $dir/web/<name>/public serves <name>.$site"
 }
 
 # Directories in /srv/www without a haic-web site (left after site-del).
@@ -864,7 +1041,7 @@ cmd_sftp_key_add() {
     require_site "$site"
     local user
     user=$(state_get "$site" user)
-    site_dirs "$site" "$user"
+    site_dirs "$site" "$user" "$(site_layout "$site")"
     if [ -f "$SFTP_KEYS/$user" ] && awk '{ print $2 }' "$SFTP_KEYS/$user" | grep -qxF "$b64"; then
         echo "key already present: $fp"
     else
@@ -875,7 +1052,7 @@ cmd_sftp_key_add() {
         echo "key added: $fp"
     fi
     usermod -a -G "$SFTP_GROUP" "$user"
-    echo "sftp: user $user, chroot $SITES_ROOT/$site, start directory /public"
+    echo "sftp: user $user, chroot $SITES_ROOT/$site, start directory $([ "$(site_layout "$site")" = web ] && echo /web || echo /)"
 }
 
 cmd_sftp_key_del() {
@@ -938,10 +1115,10 @@ cmd_sftp_db_tunnel() {
     fi
 }
 
-[ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-php|site-tls|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
+[ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-php|site-tls|site-subdomains|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
 action=$1
 shift
-case "$action" in setup|site-add|site-php|site-tls|site-del|site-purge|sftp-setup|sftp-key-add|sftp-key-del|sftp-db-tunnel) audit "haic-web $action $*" ;; esac
+case "$action" in setup|site-add|site-php|site-tls|site-subdomains|site-del|site-purge|sftp-setup|sftp-key-add|sftp-key-del|sftp-db-tunnel) audit "haic-web $action $*" ;; esac
 case "$action" in
     setup)     cmd_setup "$@" ;;
     site-list) cmd_site_list "$@" ;;
@@ -949,6 +1126,7 @@ case "$action" in
     site-add)  cmd_site_add "$@" ;;
     site-php)  cmd_site_php "$@" ;;
     site-tls)  cmd_site_tls "$@" ;;
+    site-subdomains) cmd_site_subdomains "$@" ;;
     site-del)  cmd_site_del "$@" ;;
     site-leftovers) cmd_site_leftovers "$@" ;;
     site-purge)     cmd_site_purge "$@" ;;
