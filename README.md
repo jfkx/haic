@@ -28,3 +28,7 @@ docker compose up -d --build
 docker compose logs haic                # instance public SSH key → bootstrap
 docker compose exec haic claude
 ```
+
+To chat with the controller from claude.ai/code or the Claude mobile app, set
+`HAIC_REMOTE_CONTROL=1` in `.env` and `docker compose up -d`: the container
+then runs Claude Code Remote Control (session `haic-<instance>`).

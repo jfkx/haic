@@ -30,6 +30,7 @@ services:
     environment:
       HAIC_INSTANCE: ${HAIC_INSTANCE}
       HAIC_CONFIG: /etc/haic
+      HAIC_REMOTE_CONTROL: ${HAIC_REMOTE_CONTROL:-0}
     volumes:
       - ./home:/home/haic
       - ./config:/etc/haic

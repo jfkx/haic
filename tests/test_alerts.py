@@ -54,6 +54,24 @@ def test_discord_payload_is_json(tmp_path):
     assert data["username"] == "haic" and 'quote " and \\ backslash' in data["content"]
 
 
+def test_daily_summary(tmp_path):
+    h(tmp_path, "alerts-set", "discord", "https://discord.com/api/webhooks/123456789012/" + "a" * 40)
+    res = h(tmp_path, "alerts-summary", "on", "06:45")
+    assert res.returncode == 0 and "daily_summary=06:45" in res.stdout
+    f = tmp_path / "input"
+    f.write_text("ok\tdisk\t50% used\nok\tcert:a.cz\texpires in 80 days\nwarn\tbackup:shop\t40 h old\n")
+    out = h(tmp_path, "summary", input_file=f).stdout
+    assert "daily summary – 1 warn" in out and "Checks: 2 ok, 1 warn, 0 crit" in out
+    assert "Certificates:\n  a.cz: expires in 80 days" in out and "Database dumps:\n  shop: 40 h old" in out
+    data = json.loads(out.split("=== discord json\n", 1)[1].splitlines()[0])
+    assert data["content"].startswith("**haic ")
+    assert "daily_summary=off" in h(tmp_path, "alerts-summary", "off").stdout
+
+
+def test_summary_needs_channel(tmp_path):
+    assert h(tmp_path, "alerts-summary", "on").returncode == 1
+
+
 def test_status_is_masked(tmp_path):
     h(tmp_path, "alerts-set", "ntfy", "https://ntfy.sh/very-secret-topic-name", "tk_abcdefghijklmnop")
     out = h(tmp_path, "alerts-status").stdout
@@ -70,6 +88,12 @@ def test_status_is_masked(tmp_path):
     ("alerts-set", "slack", "https://hooks.slack.com/x"),
     ("alerts-remove", "email"),
     ("alerts-test", "x"),
+    ("alerts-summary",),
+    ("alerts-summary", "on", "25:00"),
+    ("alerts-summary", "on", "7:30"),
+    ("alerts-summary", "on", "07:30", "x"),
+    ("alerts-summary", "daily"),
+    ("summary", "x"),
     ("run", "x"),
     ("check", "x"),
     (),

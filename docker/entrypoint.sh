@@ -40,4 +40,13 @@ if [ ! -f "${HAIC_CONFIG:-/etc/haic}/inventory.yaml" ]; then
     echo "haic: WARNING – ${HAIC_CONFIG:-/etc/haic}/inventory.yaml is missing (template: /opt/haic/examples/config/)" >&2
 fi
 
+# Remote Control (HAIC_REMOTE_CONTROL=1): instead of idling, serve the
+# controller to claude.ai/code and the Claude mobile app. Needs the Claude
+# login in the home volume and a trusted ~/controller (run `claude` there once).
+if [ "${HAIC_REMOTE_CONTROL:-0}" = 1 ] && [ "${1:-}" = sleep ]; then
+    cd "$workdir"
+    echo "haic: starting Remote Control as haic-${HAIC_INSTANCE:-default}"
+    exec /opt/claude/.local/bin/claude remote-control --name "haic-${HAIC_INSTANCE:-default}"
+fi
+
 exec "$@"

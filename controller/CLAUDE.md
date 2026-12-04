@@ -19,6 +19,7 @@ an hourly timer there that notifies only about changes (new problem, other
 severity, resolved) – independent of this controller. The URLs and tokens
 are secrets: never repeat them, never write them into the notes;
 `alerts_status` shows them masked, `alerts_test` sends a test message.
+`alerts_summary` sends a daily report (also when all is fine) at a set time.
 
 ## Before you start
 
