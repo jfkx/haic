@@ -46,6 +46,12 @@
 # folder. Sites created before (layout "classic", files in public/) are
 # converted by site-subdomains on: public/ moves to web/www/public.
 #
+# nginx (www-data) reads files through their group: www-data (inherited from
+# the setgid web/) or the site user's own group – www-data is a member of
+# each site group, because SFTP clients that preserve permissions drop the
+# setgid bit and new folders then get the site user's group. PHP runs as the
+# site user, so this gives no site access to another site's files.
+#
 # PHP limits per site (defaults 256 MB memory, 64 MB upload, 10 workers):
 # memory = memory_limit, upload = upload_max_filesize (post_max_size and
 # nginx client_max_body_size get 8 MB more for form fields), workers =
@@ -357,6 +363,11 @@ state_get() { # <site> <key>
     sed -n "s/^$2=//p" "$STATE_DIR/$1.env"
 }
 
+# nginx workers get their groups at start (initgroups), so a reload applies it.
+web_group() { # <user> – www-data may read files with the site user's group
+    id -nG www-data 2>/dev/null | tr ' ' '\n' | grep -qx "$1" || usermod -a -G "$1" www-data
+}
+
 state_set() { # <site> <key> <value>
     sed -i "/^$2=/d" "$STATE_DIR/$1.env"
     printf '%s=%s\n' "$2" "$3" >> "$STATE_DIR/$1.env"
@@ -558,6 +569,7 @@ EOF
     for f in "$STATE_DIR"/*.env; do
         [ -e "$f" ] || continue
         site=$(basename "$f" .env)
+        web_group "$(state_get "$site" user)"
         if ! apply_site "$site"; then
             echo "warning: site $site could not be updated, previous configuration kept" >&2
         fi
@@ -634,6 +646,8 @@ show_hostnames() { # <site> – which folder in web/ serves which hostname
             state="not served – $name.$site is a separate site"
         elif [ ! -d "$d/public" ]; then
             state="not served yet (no public/ folder)"
+        elif ! runuser -u www-data -- test -r "$d/public" -a -x "$d/public" 2>/dev/null; then
+            state="$name.$site – but the web server cannot read $name/public (permissions: group and g+rx needed)"
         else
             state="$name.$site"
         fi
@@ -719,6 +733,7 @@ cmd_site_add() {
         useradd --system --no-create-home --home-dir "$SITES_ROOT/$site" \
             --shell /usr/sbin/nologin --comment "haic site $site" "$user"
     fi
+    web_group "$user"
     # A leftover directory of the classic layout keeps that layout (files stay).
     local layout=web root
     if [ -d "$SITES_ROOT/$site/public" ] && [ ! -e "$SITES_ROOT/$site/web" ]; then
