@@ -31,4 +31,8 @@ docker compose exec haic claude
 
 To chat with the controller from claude.ai/code or the Claude mobile app, set
 `HAIC_REMOTE_CONTROL=1` in `.env` and `docker compose up -d`: the container
-then runs Claude Code Remote Control (session `haic-<instance>`).
+then runs Claude Code Remote Control (session `haic-<instance>`). On the first
+start Remote Control asks once "Enable Remote Control? (y/n)" and waits (the
+question is not visible in `docker compose logs`): `docker attach haic-<instance>`,
+press `y` and Enter, detach with Ctrl-P Ctrl-Q (not Ctrl-C). The answer is kept
+in `home/`, rebuilds do not ask again.
