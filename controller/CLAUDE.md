@@ -146,7 +146,11 @@ are secrets: never repeat them, never write them into the notes;
   no admin step, no reload. Requires DNS `*.<site>` (an account's zone has
   `*` A) and for HTTPS a certificate with `*.<site>` (accounts get one).
   Subdomains share the site's PHP pool, limits and logs (the access log
-  records the host). `site_show` lists which folder serves which hostname.
+  records the host). `site_show` lists which folder serves which hostname
+  and flags folders the web server cannot read (a 404 with "Permission
+  denied" in the site's nginx error log – the user must give the group
+  read access, g+rX). `.htaccess` has no effect on nginx; requests for
+  missing files go to /index.php.
   A separate site `<name>.<site>` (own user, pool, SFTP) wins over a folder.
   Older sites (files in `public/`) are converted by `site_subdomains
   enabled=true` – it moves `public/` to `web/www/public`, ask first.
