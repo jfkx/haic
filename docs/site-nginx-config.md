@@ -87,5 +87,25 @@ add_header X-Frame-Options SAMEORIGIN always;
 location ~* \.(css|js|png|jpg|svg|woff2)$ { expires 30d; }
 ```
 
+## Security headers
+
+Every site sends these headers by default. `Strict-Transport-Security` is
+only sent over HTTPS.
+
+```
+Strict-Transport-Security: max-age=15552000
+X-Content-Type-Options: nosniff
+X-Frame-Options: SAMEORIGIN
+Referrer-Policy: strict-origin-when-cross-origin
+```
+
+To change one of them, set it with `add_header` at the top level of your
+file, i.e. not inside a `location`. Your value then replaces the default,
+for example `add_header X-Frame-Options DENY always;`.
+
+**nginx caveat:** a `location` that has its own `add_header` drops *all*
+top-level headers for that location, including the defaults. If you add a
+header inside a `location`, repeat the security headers there too.
+
 Regular expressions that contain `{` or `}` must be quoted:
 `location ~ "^/[a-z]{2}/"`.
