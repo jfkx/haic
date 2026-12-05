@@ -428,6 +428,8 @@ php_admin_flag[log_errors] = on
 php_admin_value[memory_limit] = ${memory}M
 php_admin_value[upload_max_filesize] = ${upload}M
 php_admin_value[post_max_size] = $((upload + 8))M
+; Websites do not send mail through the server (use an SMTP account instead).
+php_admin_value[sendmail_path] = /bin/false
 EOF
 }
 

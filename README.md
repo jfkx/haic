@@ -10,7 +10,7 @@ cp examples/haic.env .env   # instance config (HAIC_CONFIG → inventory.yaml, n
 uv sync                     # dependencies
 uv run pytest               # tests
 uv run haic-mcp             # MCP server (stdio), registered in .mcp.json
-scripts/bootstrap-server.sh admin@server sudo   # server bootstrap (root)
+scripts/bootstrap-server.sh --harden admin@server sudo   # server bootstrap (root)
 ```
 
 ## Controller container (controller instance)

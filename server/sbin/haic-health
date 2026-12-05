@@ -29,7 +29,8 @@
 # Daily summary (alerts-summary on): haic-health-summary.timer sends a report
 # every day even when all is fine – status and problems, counts of
 # certificates / sites / zones / database dumps (problems are listed, the rest
-# only counted), system, pending updates, fail2ban, haic activity of 24 h.
+# only counted), system, pending updates, fail2ban, failed sudo attempts,
+# root's mail, haic activity of 24 h.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -347,6 +348,17 @@ summary_text() { # checks output on stdin; prints the report body
             banned=$(( banned + $(fail2ban-client status "$j" 2>/dev/null | awk '/Currently banned/ { print $NF }') ))
         done
         printf '\nfail2ban: %s bans in 24 h, %s currently banned\n' "$bans" "$banned"
+    fi
+    # sudo logs every failed or forbidden attempt; root's mail (cron, sudo
+    # notices) would otherwise go unread in /var/mail/root.
+    local sudo_fail mails
+    sudo_fail=$(journalctl -q -t sudo --since '-24h' --no-pager -o cat 2>/dev/null \
+        | grep -c -E 'incorrect password attempt|NOT in sudoers|command not allowed|a password is required' || true)
+    printf '\nsudo: %s failed or forbidden attempts in 24 h\n' "$sudo_fail"
+    if [ -s /var/mail/root ]; then
+        mails=$(grep -c '^From ' /var/mail/root || true)
+        printf 'root mail: %s messages in /var/mail/root, latest:\n' "$mails"
+        grep '^Subject: ' /var/mail/root | tail -n 3 | cut -c10-120 | sed 's/^/• /'
     fi
     journalctl -q -t haic --since '-24h' --no-pager -o short-iso 2>/dev/null | format_actions
 }
