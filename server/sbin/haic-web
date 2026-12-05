@@ -8,6 +8,8 @@
 #   haic-web site-add <site> <php-version|none> [--cert <cert-name>] [--no-subdomains]
 #                     [--memory <MB>] [--upload <MB>] [--workers <N>] [<alias>...]
 #   haic-web site-subdomains <site> on|off
+#   haic-web conf-sync                  timer: apply site users' nginx configs
+#   haic-web conf-check                 validate a site nginx config on stdin
 #   haic-web site-php <site> [version=<X.Y|none>] [memory=<MB>] [upload=<MB>] [workers=<N>]
 #   haic-web site-tls <site> <cert-name|off>
 #   haic-web site-del <site>
@@ -52,6 +54,17 @@
 # setgid bit and new folders then get the site user's group. PHP runs as the
 # site user, so this gives no site access to another site's files.
 #
+# Own nginx configuration (self-service): web/<name>/conf/nginx.conf (also
+# web/www/ for the site itself) is picked up within a minute by
+# haic-web-sync.timer. It is read as the site user, checked against an
+# allowlist (location, if, rewrite, return, set, try_files, error_page,
+# add_header, ... – nothing that names a file, socket, upstream or log;
+# internal targets without variables before "?"), re-emitted canonically to
+# /etc/nginx/haic-conf/<site>/<name>.conf and included in the server block of
+# that hostname (subdomains get their own block). nginx -t decides; a failing
+# config is not applied and the previous one stays. The result is written
+# for the user to conf/nginx.conf.status.
+#
 # PHP limits per site (defaults 256 MB memory, 64 MB upload, 10 workers):
 # memory = memory_limit, upload = upload_max_filesize (post_max_size and
 # nginx client_max_body_size get 8 MB more for form fields), workers =
@@ -88,13 +101,244 @@ TUNNEL_GROUP=haic-dbtunnel
 SFTP_KEYS=/etc/ssh/haic-sftp-keys
 SSHD_DROPIN=/etc/ssh/sshd_config.d/haic-sftp.conf
 LOGROTATE_DIR=/etc/logrotate.d
+NGINX_USER_CONF=/etc/nginx/haic-conf
+CONF_STATE=$STATE_DIR/conf
+SYNC_UNIT=/etc/systemd/system/haic-web-sync
+MAX_SUBDOMAIN_CONFS=200
 
 # Dry run (prints the rendered configuration) – only for an unprivileged user
 # (tests); under sudo the uid is 0 and the variable is ignored.
 dry_run=0
 if [ "$(id -u)" -ne 0 ] && [ "${HAIC_WEB_DRY_RUN:-}" = 1 ]; then
     dry_run=1
+    # tests: validated site configs to render
+    NGINX_USER_CONF=${HAIC_WEB_CONF_STORE:-$NGINX_USER_CONF}
 fi
+
+read -r -d '' CONF_VALIDATOR <<'PERL' || true
+# Validator of a site user's nginx configuration (web/<name>/conf/nginx.conf).
+# Reads the file on stdin; prints a canonical copy that nginx parses exactly
+# as validated (every token re-quoted), or "line N: reason" on stderr, exit 2.
+# Only an allowlist of directives is accepted – nothing that names a file,
+# a socket, an upstream or a log, so a site user cannot reach outside the
+# site. Internal targets (rewrite without redirect, try_files, error_page,
+# index) may not take variables before "?" (except $uri in try_files) and no
+# "..", so request data cannot turn into a path outside the document root.
+use strict;
+use warnings;
+
+my $src = do { local $/; <STDIN> };
+$src = '' unless defined $src;
+
+sub fail {
+    my ($ln, $msg) = @_;
+    print STDERR (($ln ? "line $ln: " : '') . "$msg\n");
+    exit 2;
+}
+
+fail(0, 'the file is larger than 64 KB') if length($src) > 65536;
+fail(0, 'the file contains binary or control characters') if $src =~ /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+
+# ---- tokens, as nginx reads them (ngx_conf_read_token)
+my %esc = ('"' => '"', "'" => "'", '\\' => '\\', 't' => "\t", 'r' => "\r", 'n' => "\n");
+my @tok;
+my ($i, $n, $line) = (0, length($src), 1);
+while ($i < $n) {
+    my $c = substr($src, $i, 1);
+    if ($c eq "\n") { $line++; $i++; next; }
+    if ($c eq ' ' || $c eq "\t" || $c eq "\r") { $i++; next; }
+    if ($c eq '#') { my $j = index($src, "\n", $i); $i = $j < 0 ? $n : $j; next; }
+    if ($c eq ';' || $c eq '{' || $c eq '}') { push @tok, [$c, $c, $line]; $i++; next; }
+    my ($v, $start) = ('', $line);
+    if ($c eq '"' || $c eq "'") {
+        $i++;
+        while (1) {
+            fail($start, 'unterminated quoted string') if $i >= $n;
+            my $d = substr($src, $i, 1);
+            if ($d eq '\\' && $i + 1 < $n) {
+                my $e = substr($src, $i + 1, 1);
+                $v .= exists $esc{$e} ? $esc{$e} : "\\$e";
+                $line++ if $e eq "\n";
+                $i += 2;
+                next;
+            }
+            $i++;
+            last if $d eq $c;
+            $line++ if $d eq "\n";
+            $v .= $d;
+        }
+        my $next = $i < $n ? substr($src, $i, 1) : ' ';
+        fail($line, 'a quoted string must be followed by a space, ";" or "{"') unless $next =~ /[ \t\r\n;{)]/;
+    } else {
+        while ($i < $n) {
+            my $d = substr($src, $i, 1);
+            if ($d eq '\\' && $i + 1 < $n) {
+                my $e = substr($src, $i + 1, 1);
+                $v .= exists $esc{$e} ? $esc{$e} : "\\$e";
+                $line++ if $e eq "\n";
+                $i += 2;
+                next;
+            }
+            last if $d =~ /[ \t\r\n;]/;
+            last if $d eq '{' && $v !~ /\$\z/;
+            $v .= $d;
+            $i++;
+        }
+    }
+    push @tok, ['w', $v, $start];
+}
+
+# ---- rules
+my @ALLOWED = qw(location if rewrite return set break try_files internal index error_page
+                 add_header expires default_type charset allow deny autoindex);
+my %allowed = map { $_ => 1 } @ALLOWED;
+my %is_block = (location => 1, if => 1);
+my %meta;
+
+sub path_ok {    # path part of an internal target: no "..", no variables (but $uri if allowed)
+    my ($p, $allow_uri) = @_;
+    return 0 if $p =~ /\.\./;
+    $p =~ s/\$\{(?:uri|document_uri)\}|\$(?:uri|document_uri)(?![A-Za-z0-9_])//g if $allow_uri;
+    return $p !~ /\$/;
+}
+
+sub before_query { my $s = shift; $s =~ s/\?.*\z//s; return $s; }
+
+sub check {
+    my ($name, $args, $block, $ctx, $ln) = @_;
+    my $nargs = @$args;
+    fail($ln, "\"$name\" is not allowed (allowed: " . join(', ', @ALLOWED) . ')') unless $allowed{$name};
+    fail($ln, "\"$name\" needs a { } block") if $is_block{$name} && !$block;
+    fail($ln, "\"$name\" cannot have a { } block") if !$is_block{$name} && $block;
+    if ($name eq 'location') {
+        fail($ln, 'location needs a path') unless $nargs == 1 || $nargs == 2;
+        fail($ln, "unknown location modifier \"$args->[0]\"") if $nargs == 2 && $args->[0] !~ /\A(?:=|~|~\*|\^~)\z/;
+        $meta{root} = 1 if $ctx eq 'server'
+            && (($nargs == 1 && $args->[0] eq '/') || ($nargs == 2 && $args->[0] eq '^~' && $args->[1] eq '/'));
+    } elsif ($name eq 'if') {
+        fail($ln, 'if needs a condition') unless $nargs;
+        for my $k (0 .. $nargs - 1) {
+            (my $w = $args->[$k]) =~ s/\A\(//;
+            next unless $w =~ /\A!?-[fdex]\z/;
+            (my $f = $args->[$k + 1] // '') =~ s/\)\z//;
+            fail($ln, 'file tests in "if" may only check $request_filename') unless $f eq '$request_filename';
+        }
+    } elsif ($name eq 'rewrite') {
+        fail($ln, 'rewrite needs a regex and a replacement') unless $nargs == 2 || $nargs == 3;
+        my $flag = $args->[2] // '';
+        fail($ln, "unknown rewrite flag \"$flag\"") if $nargs == 3 && $flag !~ /\A(?:last|break|redirect|permanent)\z/;
+        my $to = $args->[1];
+        my $external = $flag eq 'redirect' || $flag eq 'permanent' || $to =~ m{\A(?:https?://|\$scheme)};
+        fail($ln, 'an internal rewrite target may not contain variables or ".." before "?" '
+                . '(put them into the query part, or use redirect/permanent)')
+            unless $external || path_ok(before_query($to), 0);
+    } elsif ($name eq 'return') {
+        fail($ln, 'return needs a code and/or a URL or text') unless $nargs == 1 || $nargs == 2;
+    } elsif ($name eq 'set') {
+        fail($ln, 'set needs a variable and a value') unless $nargs == 2;
+        fail($ln, "invalid variable name \"$args->[0]\"")
+            unless $args->[0] =~ /\A\$[A-Za-z0-9_]+\z/ && $args->[0] !~ /\A\$haic_/;
+    } elsif ($name eq 'try_files') {
+        fail($ln, 'try_files needs at least two arguments') unless $nargs >= 2;
+        for my $k (0 .. $nargs - 1) {
+            my $w = $args->[$k];
+            next if $k == $nargs - 1 && $w =~ /\A(?:=\d{3}|\@[A-Za-z0-9_-]+)\z/;
+            fail($ln, "try_files may use only \$uri as a variable before \"?\" and no \"..\": $w")
+                unless path_ok(before_query($w), 1);
+        }
+    } elsif ($name eq 'error_page') {
+        fail($ln, 'error_page needs codes and a URI') unless $nargs >= 2;
+        my $to = $args->[-1];
+        fail($ln, "error_page target may not contain variables or \"..\" before \"?\": $to")
+            unless $to =~ /\A\@[A-Za-z0-9_-]+\z/ || $to =~ m{\Ahttps?://} || path_ok(before_query($to), 0);
+        for my $code (@$args[0 .. $nargs - 2]) {
+            fail($ln, "invalid error_page code \"$code\"") unless $code =~ /\A(?:\d{3}|=\d{0,3})\z/;
+        }
+    } elsif ($name eq 'index') {
+        fail($ln, 'index needs a file name') unless $nargs;
+        for my $w (@$args) { fail($ln, "index may not contain variables or \"..\": $w") unless path_ok($w, 0); }
+        $meta{index} = 1 if $ctx eq 'server';
+    } elsif ($name eq 'internal' || $name eq 'break') {
+        fail($ln, "\"$name\" takes no arguments") if $nargs;
+    } elsif ($name eq 'add_header') {
+        fail($ln, 'add_header needs a name and a value') unless $nargs == 2 || ($nargs == 3 && $args->[2] eq 'always');
+    } elsif ($name eq 'autoindex') {
+        fail($ln, 'autoindex takes on or off') unless $nargs == 1 && $args->[0] =~ /\A(?:on|off)\z/;
+    } else {    # expires default_type charset allow deny
+        fail($ln, "\"$name\" needs one or two arguments") unless $nargs == 1 || $nargs == 2;
+    }
+}
+
+# ---- structure
+my ($pos, $count) = (0, 0);
+sub parse_block {
+    my ($ctx, $depth, $open_line) = @_;
+    my @stmts;
+    while (1) {
+        if ($pos >= @tok) {
+            fail($open_line, 'block is not closed (missing "}")') if $depth;
+            return \@stmts;
+        }
+        my $t = $tok[$pos];
+        if ($t->[0] eq '}') {
+            fail($t->[2], 'unexpected "}"') unless $depth;
+            $pos++;
+            return \@stmts;
+        }
+        fail($t->[2], "unexpected \"$t->[0]\"") unless $t->[0] eq 'w';
+        my $ln = $t->[2];
+        my @words;
+        push @words, $tok[$pos++][1] while $pos < @tok && $tok[$pos][0] eq 'w';
+        fail($ln, 'missing ";" at the end') if $pos >= @tok;
+        my $end = $tok[$pos][0];
+        fail($ln, 'missing ";" before "}"') if $end eq '}';
+        $pos++;
+        fail($ln, 'too many directives (max 1000)') if ++$count > 1000;
+        my ($name, @args) = @words;
+        check($name, \@args, $end eq '{', $ctx, $ln);
+        my $children;
+        if ($end eq '{') {
+            fail($ln, 'blocks nested too deep (max 8)') if $depth >= 8;
+            $children = parse_block($name, $depth + 1, $ln);
+        }
+        push @stmts, [$name, \@args, $children];
+    }
+}
+my $tree = parse_block('server', 0, 0);
+
+# ---- canonical output: bare tokens only from a safe set, everything else
+# double-quoted (nginx unescapes \" \\ \t \r \n inside quotes)
+sub tok_out {
+    my $w = shift;
+    return $w if $w =~ m{\A[A-Za-z0-9_\-./\$^~*?:=@!()|\[\]+,%&<>]+\z};
+    $w =~ s/\\/\\\\/g;
+    $w =~ s/"/\\"/g;
+    $w =~ s/\t/\\t/g;
+    $w =~ s/\n/\\n/g;
+    $w =~ s/\r/\\r/g;
+    return "\"$w\"";
+}
+
+sub emit {
+    my ($stmts, $depth) = @_;
+    for my $s (@$stmts) {
+        my ($name, $args, $children) = @$s;
+        my $text = ('    ' x $depth) . join(' ', map { tok_out($_) } $name, @$args);
+        if ($children) {
+            print "$text {\n";
+            emit($children, $depth + 1);
+            print '    ' x $depth, "}\n";
+        } else {
+            print "$text;\n";
+        }
+    }
+}
+print "# haic: own-root-location\n" if $meta{root};
+print "# haic: own-index\n" if $meta{index};
+emit($tree, 0);
+PERL
+
+conf_validate() { perl -e "$CONF_VALIDATOR"; }
 
 LABEL='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
 TLD='([a-z]{2,63}|xn--[a-z0-9-]{1,59})'
@@ -184,20 +428,22 @@ php_admin_value[post_max_size] = $((upload + 8))M
 EOF
 }
 
-render_locations() { # <site> <php>
-    local site=$1 php=$2
+render_locations() { # <site> <php> [<1 = the site user's config has its own location />]
+    local site=$1 php=$2 own_root=${3:-0}
     if [ "$php" = none ]; then
-        cat <<'EOF'
+        [ "$own_root" = 1 ] || cat <<'EOF'
     location / {
         try_files $uri $uri/ =404;
     }
 EOF
     else
-        cat <<EOF
+        [ "$own_root" = 1 ] || cat <<EOF
     location / {
         try_files \$uri \$uri/ /index.php?\$query_string;
     }
 
+EOF
+        cat <<EOF
     location ~ \\.php\$ {
         try_files \$uri =404;
         fastcgi_split_path_info ^(.+\\.php)(/.+)\$;
@@ -221,10 +467,14 @@ site_root() { # <site> <layout> – document root of the site and its aliases
     if [ "$2" = web ]; then printf '%s/%s/web/www/public' "$SITES_ROOT" "$1"; else printf '%s/%s/public' "$SITES_ROOT" "$1"; fi
 }
 
-render_server() { # <site> <php> <cert|-> <server_name> <root> <upload MB>
-    local site=$1 php=$2 cert=$3 names=$4 root=$5 upload=$6 dir="$SITES_ROOT/$1" fmt=""
-    local index="index.html"
+render_server() { # <site> <php> <cert|-> <server_name> <root> <upload MB> [<validated user config>]
+    local site=$1 php=$2 cert=$3 names=$4 root=$5 upload=$6 inc=${7:-} dir="$SITES_ROOT/$1" fmt=""
+    local index="index.html" own_root=0
     [ "$php" = none ] || index="index.php index.html"
+    if [ -n "$inc" ]; then
+        ! grep -qx '# haic: own-root-location' "$inc" || own_root=1
+        ! grep -qx '# haic: own-index' "$inc" || index=""
+    fi
     if [ "$dry_run" = 1 ] || grep -qs '^log_format haic ' "$NGINX_GLOBAL"; then fmt=" haic"; fi
     if [ "$cert" = - ]; then
         cat <<EOF
@@ -252,10 +502,10 @@ server {
     ssl_certificate_key $LE_LIVE/$cert/privkey.pem;
 EOF
     fi
+    echo
+    echo "    root $root;"
+    [ -z "$index" ] || echo "    index $index;"
     cat <<EOF
-
-    root $root;
-    index $index;
     access_log /var/log/nginx/$site.access.log$fmt;
     error_log /var/log/nginx/$site.error.log;
     client_max_body_size $((upload + 8))m;
@@ -263,20 +513,54 @@ EOF
     disable_symlinks if_not_owner from=$dir;
 
 EOF
-    render_locations "$site" "$php"
+    if [ -n "$inc" ]; then
+        echo "    # The site user's conf/nginx.conf (validated copy)."
+        echo "    include $inc;"
+        echo
+    fi
+    render_locations "$site" "$php" "$own_root"
     echo "}"
+}
+
+# Site that serves a hostname (as its name or an alias), empty if none.
+name_owner() { # <hostname>
+    local f
+    for f in "$STATE_DIR"/*.env; do
+        [ -e "$f" ] || continue
+        if grep -E '^(site|aliases)=' "$f" | cut -d= -f2- | tr ' ' '\n' | grep -qxF "$1"; then
+            basename "$f" .env
+            return 0
+        fi
+    done
+}
+
+user_conf() { # <site> <name> – validated config file, if any
+    [ ! -f "$NGINX_USER_CONF/$1/$2.conf" ] || echo "$NGINX_USER_CONF/$1/$2.conf"
 }
 
 render_vhost() { # <site> <php> <cert|-> <names> <upload MB> <layout> <subdomains on|off>
     local site=$1 php=$2 cert=$3 names=$4 upload=$5 layout=$6 subdomains=$7 esc
     echo "# Managed by haic-web – do not edit by hand."
-    render_server "$site" "$php" "$cert" "$names" "$(site_root "$site" "$layout")" "$upload"
+    local inc=""
+    [ "$layout" != web ] || inc=$(user_conf "$site" www)
+    render_server "$site" "$php" "$cert" "$names" "$(site_root "$site" "$layout")" "$upload" "$inc"
     if [ "$subdomains" = on ]; then
         esc=$(sed 's/\./\\./g' <<<"$site")
         echo
         echo "# Subdomains: web/<name>/public (created by the site user) serves <name>.$site."
         render_server "$site" "$php" "$cert" "\"~^(?<haic_sub>$LABEL)\\.$esc\$\"" \
             "$SITES_ROOT/$site/web/\$haic_sub/public" "$upload"
+        # Subdomains with their own conf/nginx.conf get their own server block.
+        local f name
+        for f in "$NGINX_USER_CONF/$site"/*.conf; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f" .conf)
+            [ "$name" != www ] && [[ $name =~ ^$LABEL$ ]] || continue
+            [ -z "$(name_owner "$name.$site")" ] || continue
+            echo
+            echo "# web/$name with its own conf/nginx.conf"
+            render_server "$site" "$php" "$cert" "$name.$site" "$SITES_ROOT/$site/web/$name/public" "$upload" "$f"
+        done
     fi
 }
 
@@ -562,6 +846,17 @@ EOF
     [ -z "$old_global" ] || rm -f "$old_global"
     [ "$changed" = 0 ] || systemctl reload nginx
 
+    # Site users' own nginx configs are applied by a timer on the server.
+    printf '%s\n' "# Managed by haic-web." "[Unit]" \
+        "Description=haic: apply site users' nginx configs (web/<name>/conf/nginx.conf)" "" \
+        "[Service]" "Type=oneshot" "ExecStart=/usr/local/sbin/haic-web conf-sync" "LogLevelMax=notice" \
+        > "$SYNC_UNIT.service"
+    printf '%s\n' "# Managed by haic-web." "[Unit]" "Description=haic: apply site users' nginx configs" "" \
+        "[Timer]" "OnCalendar=minutely" "AccuracySec=5s" "" "[Install]" "WantedBy=timers.target" \
+        > "$SYNC_UNIT.timer"
+    systemctl daemon-reload
+    systemctl enable --now haic-web-sync.timer >/dev/null 2>&1
+
     # Existing sites are re-rendered, so they get what newer versions add
     # (logrotate, log format, symlink protection); each one is checked and
     # rolled back on its own.
@@ -646,10 +941,15 @@ show_hostnames() { # <site> – which folder in web/ serves which hostname
             state="not served – $name.$site is a separate site"
         elif [ ! -d "$d/public" ]; then
             state="not served yet (no public/ folder)"
-        elif ! runuser -u www-data -- test -r "$d/public" -a -x "$d/public" 2>/dev/null; then
+        elif ! as_user www-data test -r "$d/public" -a -x "$d/public" 2>/dev/null; then
             state="$name.$site – but the web server cannot read $name/public (permissions: group and g+rx needed)"
         else
             state="$name.$site"
+        fi
+        if [ -f "$NGINX_USER_CONF/$site/$name.conf" ]; then
+            state="${state% } [own conf/nginx.conf active]"
+        elif [ -f "$d/conf/nginx.conf" ]; then
+            state="${state% } [conf/nginx.conf not applied – see conf/nginx.conf.status]"
         fi
         printf '%s -> %s\n' "$name" "${state% }"
     done
@@ -726,6 +1026,11 @@ cmd_site_add() {
         done
     done
     [ "$subdomains" = off ] || check_no_wildcard_alias "$site"
+    for n in "${all_names[@]}"; do
+        if [ -f "$NGINX_USER_CONF/${n#*.}/${n%%.*}.conf" ]; then
+            fail "$n has its own config in site ${n#*.} (web/${n%%.*}/conf/nginx.conf) – remove it first"
+        fi
+    done
     [ -z "$cert" ] || check_cert "$cert" "${all_names[@]}"
     [ -z "$cert" ] || [ "$subdomains" = off ] || check_wildcard_cert "$cert" "$site"
 
@@ -879,6 +1184,137 @@ cmd_site_subdomains() {
     [ "$want" = off ] || echo "a folder $dir/web/<name>/public serves <name>.$site"
 }
 
+# ------------------------------------------------------------- site users' nginx configs
+
+# Run a command as a user without PAM (no session log lines every minute).
+as_user() { # <user> <command...>
+    local u=$1
+    shift
+    timeout 10 setpriv --reuid="$u" --regid="$u" --init-groups -- "$@"
+}
+
+conf_status() { # <site> <user> <name> <text> – written as the site user
+    printf '%s\n' "$4" | as_user "$2" tee "$SITES_ROOT/$1/web/$3/conf/nginx.conf.status" >/dev/null 2>&1 || true
+}
+
+conf_eligible() { # <site> <name> – folder whose config may be used
+    local dir="$SITES_ROOT/$1/web/$2"
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [[ $2 =~ ^$LABEL$ ]] \
+        && { [ "$2" = www ] || [ "$(site_subdomains "$1")" = on ]; }
+}
+
+# One folder: apply its conf/nginx.conf if it changed. Change detection by a
+# stat stamp (no process per folder and minute), then the content hash.
+conf_sync_one() { # <site> <user> <name>
+    local site=$1 user=$2 name=$3
+    local src="$SITES_ROOT/$site/web/$name/conf/nginx.conf" store="$NGINX_USER_CONF/$site/$name.conf"
+    local statef="$CONF_STATE/$site/$name.state" stamp hash tmp
+    [ -f "$src" ] || return 0
+    stamp=$(stat -L -c '%i %s %Y' "$src" 2>/dev/null) || return 0
+    [ ! -f "$statef" ] || [ "$(sed -n 1p "$statef")" != "$stamp" ] || return 0
+    tmp=$(mktemp -d)
+    if ! as_user "$user" head -c 65537 "$src" > "$tmp/src" 2>/dev/null; then
+        rm -rf "$tmp"
+        return 0
+    fi
+    hash=$(sha256sum < "$tmp/src" | cut -d' ' -f1)
+    install -d -m 700 "$CONF_STATE" "$CONF_STATE/$site"
+    if [ -f "$statef" ] && [ "$(sed -n 2p "$statef")" = "$hash" ]; then
+        printf '%s\n%s\n' "$stamp" "$hash" > "$statef"
+        rm -rf "$tmp"
+        return 0
+    fi
+    printf '%s\n%s\n' "$stamp" "$hash" > "$statef"
+
+    local when host keep owner=""
+    when=$(date '+%Y-%m-%d %H:%M')
+    host=$name.$site
+    [ "$name" != www ] || host=$site
+    keep="No own configuration of $host is active."
+    [ ! -f "$store" ] || keep="The previous configuration of $host stays active."
+    [ "$name" = www ] || owner=$(name_owner "$host")
+    if [ -n "$owner" ]; then
+        conf_status "$site" "$user" "$name" "error – not applied ($when)
+$host is served by the separate site $owner – this folder is not used."
+        rm -rf "$tmp"
+        return 0
+    fi
+    if ! conf_validate < "$tmp/src" > "$tmp/out" 2> "$tmp/err"; then
+        conf_status "$site" "$user" "$name" "error – not applied ($when)
+$(head -c 600 "$tmp/err")
+$keep"
+        rm -rf "$tmp"
+        return 0
+    fi
+    {
+        echo "# Validated copy of $src"
+        echo "# made by haic-web conf-sync – do not edit, edit the site user's file instead."
+        cat "$tmp/out"
+    } > "$tmp/new"
+    install -d -o root -g root -m 755 "$NGINX_USER_CONF" "$NGINX_USER_CONF/$site"
+    [ ! -f "$store" ] || cp -p "$store" "$tmp/old"
+    install -o root -g root -m 644 "$tmp/new" "$store"
+    if apply_site "$site" 2> "$tmp/nginx"; then
+        conf_status "$site" "$user" "$name" "ok – applied $when ($host)"
+        audit "haic-web conf-sync $site $name applied"
+    else
+        if [ -f "$tmp/old" ]; then install -o root -g root -m 644 "$tmp/old" "$store"; else rm -f "$store"; fi
+        conf_status "$site" "$user" "$name" "error – not applied ($when)
+nginx: $(sed -n 's/^nginx: \[emerg\] //p' "$tmp/nginx" | sed "s#$NGINX_USER_CONF/$site/$name.conf#your configuration#g" | head -n 3)
+$keep"
+    fi
+    rm -rf "$tmp"
+}
+
+conf_sync_site() { # <site>
+    local site=$1 user name f changed=0 n=0 d
+    user=$(state_get "$site" user)
+    # configs of folders that are gone, renamed or no longer eligible
+    for f in "$CONF_STATE/$site"/*.state; do
+        [ -e "$f" ] || continue
+        name=$(basename "$f" .state)
+        if ! conf_eligible "$site" "$name" || [ ! -f "$SITES_ROOT/$site/web/$name/conf/nginx.conf" ]; then
+            rm -f "$f"
+            if [ -f "$NGINX_USER_CONF/$site/$name.conf" ]; then
+                rm -f "$NGINX_USER_CONF/$site/$name.conf"
+                changed=1
+                audit "haic-web conf-sync $site $name removed"
+            fi
+        fi
+    done
+    if [ "$changed" = 1 ] && ! apply_site "$site"; then
+        echo "warning: site $site could not be updated after removing configs" >&2
+    fi
+    for d in "$SITES_ROOT/$site/web"/*; do
+        name=$(basename "$d")
+        conf_eligible "$site" "$name" || continue
+        [ -f "$d/conf/nginx.conf" ] || continue
+        n=$((n + 1))
+        [ "$n" -le "$MAX_SUBDOMAIN_CONFS" ] || break
+        conf_sync_one "$site" "$user" "$name"
+    done
+}
+
+cmd_conf_sync() {
+    [ $# -eq 0 ] || die "usage: haic-web conf-sync"
+    [ "$dry_run" = 0 ] || die "conf-sync has no dry run"
+    [ -d "$STATE_DIR" ] || return 0
+    require_tools
+    lock
+    local f site
+    for f in "$STATE_DIR"/*.env; do
+        [ -e "$f" ] || continue
+        site=$(basename "$f" .env)
+        [ "$(site_layout "$site")" = web ] || continue
+        conf_sync_site "$site"
+    done
+}
+
+cmd_conf_check() {
+    [ $# -eq 0 ] || die "usage: haic-web conf-check < nginx.conf"
+    conf_validate
+}
+
 # Directories in /srv/www without a haic-web site (left after site-del).
 cmd_site_leftovers() {
     [ $# -eq 0 ] || die "usage: haic-web site-leftovers"
@@ -925,6 +1361,7 @@ cmd_site_purge() {
         userdel "$user" || echo "warning: could not remove user $user" >&2
     fi
     rm -f "$LOGROTATE_DIR/haic-site-$site"
+    rm -rf "${NGINX_USER_CONF:?}/$site" "${CONF_STATE:?}/$site"
     echo "site $site purged: $dir and user $user removed; files archived in $archive ($(du -h "$archive" | cut -f1))"
 }
 
@@ -954,6 +1391,7 @@ cmd_site_del() {
         rm -f "$LOGROTATE_DIR/haic-site-$site"
     fi
     rm -f "$STATE_DIR/$site.env"
+    rm -rf "${NGINX_USER_CONF:?}/$site" "${CONF_STATE:?}/$site"
     echo "site $site removed from nginx/PHP-FPM; files in $SITES_ROOT/$site and user $(site_user "$site") kept"
     local dbs
     dbs=$(grep -lx "site=$site" /var/lib/haic/db/*.env 2>/dev/null | xargs -r -n1 basename | sed 's/\.env$//' | tr '\n' ' ' || true)
@@ -1130,7 +1568,7 @@ cmd_sftp_db_tunnel() {
     fi
 }
 
-[ $# -ge 1 ] || die "usage: haic-web setup|site-list|site-show|site-add|site-php|site-tls|site-subdomains|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
+[ $# -ge 1 ] || die "usage: haic-web setup|conf-sync|conf-check|site-list|site-show|site-add|site-php|site-tls|site-subdomains|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
 action=$1
 shift
 case "$action" in setup|site-add|site-php|site-tls|site-subdomains|site-del|site-purge|sftp-setup|sftp-key-add|sftp-key-del|sftp-db-tunnel) audit "haic-web $action $*" ;; esac
@@ -1142,6 +1580,8 @@ case "$action" in
     site-php)  cmd_site_php "$@" ;;
     site-tls)  cmd_site_tls "$@" ;;
     site-subdomains) cmd_site_subdomains "$@" ;;
+    conf-sync)  cmd_conf_sync "$@" ;;
+    conf-check) cmd_conf_check "$@" ;;
     site-del)  cmd_site_del "$@" ;;
     site-leftovers) cmd_site_leftovers "$@" ;;
     site-purge)     cmd_site_purge "$@" ;;

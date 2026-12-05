@@ -151,6 +151,13 @@ are secrets: never repeat them, never write them into the notes;
   denied" in the site's nginx error log – the user must give the group
   read access, g+rX). `.htaccess` has no effect on nginx; requests for
   missing files go to /index.php.
+- Own nginx rules (pretty URLs, redirects, headers): the user puts
+  `web/<name>/conf/nginx.conf` (`web/www/` for the site itself) – a timer on
+  the server validates it within a minute against an allowlist and applies
+  it; the result is in `conf/nginx.conf.status`. Nothing for you to do; point
+  users to docs/site-nginx-config.md in the haic repository. `site_show`
+  marks hostnames with an active / not applied config. Never put a user's
+  rules into nginx any other way.
   A separate site `<name>.<site>` (own user, pool, SFTP) wins over a folder.
   Older sites (files in `public/`) are converted by `site_subdomains
   enabled=true` – it moves `public/` to `web/www/public`, ask first.
