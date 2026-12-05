@@ -244,3 +244,9 @@ def test_header_meta_and_name_check():
     out = accepted("add_header X-Test 1; location / { add_header X-Loc 1; }")
     assert "# haic: header x-test\n" in out and "x-loc" not in out
     assert check("add_header 'Bad Name' 1;").returncode == 2
+
+
+def test_pool_disables_mail():
+    env = {**os.environ, "HAIC_WEB_DRY_RUN": "1"}
+    out = subprocess.run([str(WEB), "site-add", "example.cz", "8.4"], capture_output=True, text=True, env=env).stdout
+    assert "php_admin_value[sendmail_path] = /bin/false" in out

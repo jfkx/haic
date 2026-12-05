@@ -1,7 +1,10 @@
 #!/bin/bash
 # Bootstrap of an existing server over SSH. Needs root – run by a human.
 #
-# Usage: scripts/bootstrap-server.sh <ssh-target> [method] [public-keys]
+# Usage: scripts/bootstrap-server.sh [--harden] <ssh-target> [method] [public-keys]
+#   --harden also: SSH key-only without root login and legacy MACs, postfix
+#            local only (no port 25, websites cannot send mail) – make sure
+#            your own login uses an SSH key
 #   public-keys: file with the keys of the controller instances allowed to
 #            log in as haic (replaces authorized_keys; default
 #            ~/.ssh/id_ed25519.pub)
@@ -13,7 +16,9 @@
 #   e.g.: scripts/bootstrap-server.sh admin@web1.example.com sudo
 set -euo pipefail
 
-[ $# -ge 1 ] && [ $# -le 3 ] || { echo "usage: $0 <ssh-target> [sudo|root|docker:<image>] [pubkeys-file]" >&2; exit 2; }
+harden=()
+if [ "${1:-}" = --harden ]; then harden=(--harden); shift; fi
+[ $# -ge 1 ] && [ $# -le 3 ] || { echo "usage: $0 [--harden] <ssh-target> [sudo|root|docker:<image>] [pubkeys-file]" >&2; exit 2; }
 target=$1
 via=${2:-sudo}
 pubkeys=${3:-$HOME/.ssh/id_ed25519.pub}
@@ -23,7 +28,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-"$repo/scripts/bootstrap-bundle.sh" "$tmp/bootstrap.tar" "$pubkeys"
+"$repo/scripts/bootstrap-bundle.sh" "${harden[@]}" "$tmp/bootstrap.tar" "$pubkeys"
 
 # shellcheck disable=SC2016  # expanded on the server
 remote_sh='d=$(mktemp -d) && tar -xf - -C "$d" && sh "$d/bootstrap.sh" "$d"; rc=$?; rm -rf "$d"; exit $rc'

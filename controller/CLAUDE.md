@@ -19,7 +19,9 @@ an hourly timer there that notifies only about changes (new problem, other
 severity, resolved) – independent of this controller. The URLs and tokens
 are secrets: never repeat them, never write them into the notes;
 `alerts_status` shows them masked, `alerts_test` sends a test message.
-`alerts_summary` sends a daily report (also when all is fine) at a set time.
+`alerts_summary` sends a daily report (also when all is fine) at a set time –
+including failed sudo attempts and root's mail (subjects), which would
+otherwise go unread in /var/mail/root.
 
 ## Before you start
 
@@ -158,6 +160,10 @@ are secrets: never repeat them, never write them into the notes;
   users to docs/site-nginx-config.md in the haic repository. `site_show`
   marks hostnames with an active / not applied config. Never put a user's
   rules into nginx any other way.
+- Websites cannot send mail through the server: PHP `mail()` is off in
+  the pools (`sendmail_path=/bin/false`) and hardened servers refuse mail
+  from site users. Applications send through an SMTP account of a mail
+  provider (e.g. PHPMailer with SMTP auth).
 - Every site sends security headers (HSTS 180 days on HTTPS, nosniff,
   X-Frame-Options SAMEORIGIN, Referrer-Policy); a site user overrides one
   with their own `add_header` of the same name in conf/nginx.conf.

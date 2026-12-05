@@ -2,7 +2,9 @@
 # Generates cloud-init user-data that runs server/bootstrap.sh on the first
 # boot of a new server (user haic, sudoers, signed helpers).
 #
-# Usage: scripts/cloud-init.sh [public-keys] > user-data.yaml
+# Usage: scripts/cloud-init.sh [--harden] [public-keys] > user-data.yaml
+#   --harden: SSH key-only without root login, postfix local only (see
+#             server/bootstrap.sh) – recommended for new servers
 #
 # Contains only public data (keys and the signed bundle), no secrets.
 set -euo pipefail
@@ -10,7 +12,9 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-"$repo/scripts/bootstrap-bundle.sh" "$tmp/bootstrap.tar" "$@"
+harden=()
+if [ "${1:-}" = --harden ]; then harden=(--harden); shift; fi
+"$repo/scripts/bootstrap-bundle.sh" "${harden[@]}" "$tmp/bootstrap.tar" "$@"
 
 cat <<EOF
 #cloud-config

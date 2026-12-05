@@ -194,9 +194,12 @@ PR changing server/sbin → user merges into main
 
 1. Add it to `$HAIC_CONFIG/inventory.yaml` (instance configuration, not git).
 2. Bootstrap (root, run by the user):
-   - new server: `scripts/cloud-init.sh > user-data.yaml` → user-data when
+   - new server: `scripts/cloud-init.sh [--harden] > user-data.yaml` → user-data when
      creating the VPS,
-   - existing server: `scripts/bootstrap-server.sh <ssh-target> [sudo|root|docker:<image>] [keys]`
+   - `--harden` (recommended): SSH key-only without root login and legacy
+     MACs, postfix local only (no port 25, websites cannot submit mail) –
+     the admin's own login must use an SSH key,
+   - existing server: `scripts/bootstrap-server.sh [--harden] <ssh-target> [sudo|root|docker:<image>] [keys]`
      – `keys` = file with the controller instances' public keys (replaces
      `authorized_keys` of user haic; for a test server also the
      development container's key); bootstrap details are usually in the
