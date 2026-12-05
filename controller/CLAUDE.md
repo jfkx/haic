@@ -158,6 +158,12 @@ are secrets: never repeat them, never write them into the notes;
   users to docs/site-nginx-config.md in the haic repository. `site_show`
   marks hostnames with an active / not applied config. Never put a user's
   rules into nginx any other way.
+- Every site sends security headers (HSTS 180 days on HTTPS, nosniff,
+  X-Frame-Options SAMEORIGIN, Referrer-Policy); a site user overrides one
+  with their own `add_header` of the same name in conf/nginx.conf.
+- New account zones get `*` A/AAAA (self-service subdomains) and
+  `CAA 0 issue "letsencrypt.org"`. Older zones: add them with
+  `dns_record_add` after asking.
   A separate site `<name>.<site>` (own user, pool, SFTP) wins over a folder.
   Older sites (files in `public/`) are converted by `site_subdomains
   enabled=true` – it moves `public/` to `web/www/public`, ask first.

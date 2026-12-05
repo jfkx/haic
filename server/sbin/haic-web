@@ -262,6 +262,8 @@ sub check {
         fail($ln, "\"$name\" takes no arguments") if $nargs;
     } elsif ($name eq 'add_header') {
         fail($ln, 'add_header needs a name and a value') unless $nargs == 2 || ($nargs == 3 && $args->[2] eq 'always');
+        fail($ln, "invalid header name \"$args->[0]\"") unless $args->[0] =~ /\A[A-Za-z0-9-]{1,64}\z/;
+        $meta{'header ' . lc $args->[0]} = 1 if $ctx eq 'server';
     } elsif ($name eq 'autoindex') {
         fail($ln, 'autoindex takes on or off') unless $nargs == 1 && $args->[0] =~ /\A(?:on|off)\z/;
     } else {    # expires default_type charset allow deny
@@ -335,6 +337,7 @@ sub emit {
 }
 print "# haic: own-root-location\n" if $meta{root};
 print "# haic: own-index\n" if $meta{index};
+print "# haic: $_\n" for sort grep { /\Aheader / } keys %meta;
 emit($tree, 0);
 PERL
 
@@ -513,6 +516,7 @@ EOF
     disable_symlinks if_not_owner from=$dir;
 
 EOF
+    render_headers "$cert" "$inc"
     if [ -n "$inc" ]; then
         echo "    # The site user's conf/nginx.conf (validated copy)."
         echo "    include $inc;"
@@ -520,6 +524,29 @@ EOF
     fi
     render_locations "$site" "$php" "$own_root"
     echo "}"
+}
+
+# Security headers of every site. A header the site user sets at server level
+# in conf/nginx.conf replaces ours (no duplicates). nginx drops server-level
+# headers in a location that has its own add_header – see the user docs.
+render_headers() { # <cert|-> <validated user config|empty>
+    local cert=$1 inc=$2 name value printed=0
+    while IFS='|' read -r name value; do
+        [ -n "$name" ] || continue
+        [ "$name" != Strict-Transport-Security ] || [ "$cert" != - ] || continue
+        if [ -n "$inc" ] && grep -qx "# haic: header $(lower "$name")" "$inc"; then
+            continue
+        fi
+        [ "$printed" = 1 ] || echo "    # Security headers (an own add_header of the same name in conf/nginx.conf replaces one)."
+        printed=1
+        echo "    add_header $name \"$value\" always;"
+    done <<'EOF'
+Strict-Transport-Security|max-age=15552000
+X-Content-Type-Options|nosniff
+X-Frame-Options|SAMEORIGIN
+Referrer-Policy|strict-origin-when-cross-origin
+EOF
+    [ "$printed" = 0 ] || echo
 }
 
 # Site that serves a hostname (as its name or an alias), empty if none.

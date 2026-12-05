@@ -208,3 +208,39 @@ def test_render_without_subdomains_ignores_subdomain_configs(tmp_path):
 def test_conf_actions_reject_arguments(args):
     res = subprocess.run([str(WEB), *args], capture_output=True, text=True, input="")
     assert res.returncode == 2
+
+
+def test_security_headers(tmp_path):
+    out = render(tmp_path, "www.example.cz")
+    https = out.split("listen 443", 1)[1].split("server {", 1)[0]
+    for h in ('add_header Strict-Transport-Security "max-age=15552000" always;',
+              'add_header X-Content-Type-Options "nosniff" always;',
+              'add_header X-Frame-Options "SAMEORIGIN" always;',
+              'add_header Referrer-Policy "strict-origin-when-cross-origin" always;'):
+        assert h in https
+
+
+def test_no_hsts_without_tls():
+    env = {**os.environ, "HAIC_WEB_DRY_RUN": "1"}
+    out = subprocess.run([str(WEB), "site-add", "example.cz", "none"], capture_output=True, text=True, env=env).stdout
+    assert "Strict-Transport-Security" not in out and 'X-Content-Type-Options "nosniff"' in out
+
+
+def test_own_header_replaces_default(tmp_path):
+    site = tmp_path / "example.cz"
+    site.mkdir()
+    (site / "www.conf").write_text(accepted(
+        'add_header strict-transport-security "max-age=300" always;\n'
+        'location /x { add_header X-Frame-Options DENY; }\n'))      # in a location: not a server header
+    out = render(tmp_path)
+    main = out.split("# Subdomains:", 1)[0].split("listen 443", 1)[1]
+    assert "max-age=15552000" not in main                  # replaced by the user's (in the include)
+    assert 'X-Frame-Options "SAMEORIGIN"' in main          # still ours at server level
+    sub = out.split("# Subdomains:", 1)[1]
+    assert "max-age=15552000" in sub                       # other blocks keep the default
+
+
+def test_header_meta_and_name_check():
+    out = accepted("add_header X-Test 1; location / { add_header X-Loc 1; }")
+    assert "# haic: header x-test\n" in out and "x-loc" not in out
+    assert check("add_header 'Bad Name' 1;").returncode == 2

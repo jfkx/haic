@@ -58,7 +58,7 @@ class FakeServer:
                 self.zones[a[1]] = [("@", "NS", a[2])]
                 return f"zone {a[1]} added\n"
             if cmd == "record-add":
-                self.zones[a[1]].append((a[2], a[3], a[5]))
+                self.zones[a[1]].append((a[2], a[3], " ".join(a[5:])))
                 return ""
             if cmd == "zone-del":
                 del self.zones[a[1]]
@@ -140,6 +140,8 @@ def test_create_full_account():
     recs = srv.zones["example.cz"]
     assert ("@", "NS", "ns2.example.org") in recs
     assert ("@", "A", "192.0.2.10") in recs and ("www", "A", "192.0.2.10") in recs
+    assert ("*", "A", "192.0.2.10") in recs                   # self-service subdomains
+    assert ("@", "CAA", "0 issue letsencrypt.org") in recs
     assert srv.certs["example.cz"] == "*.example.cz example.cz"
     assert srv.sites["example.cz"] == "example.cz"           # HTTPS right away
     assert srv.dbs == {"example_cz": "example.cz"}

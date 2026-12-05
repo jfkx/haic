@@ -223,12 +223,15 @@ async def create(call: Call, topo: Topology, *, php: str = "8.4", database: str 
             await r.write(dns, "haic-dns", "zone-add", d, topo.nameservers[0], topo.contact)
             for ns in topo.nameservers[1:]:
                 await r.write(dns, "haic-dns", "record-add", d, "@", "NS", "3600", ns)
-            for name in ("@", "www"):
+            # * – self-service subdomains (web/<name>/public) work without a DNS step
+            for name in ("@", "www", "*"):
                 await r.write(dns, "haic-dns", "record-add", d, name, "A", "3600", topo.ipv4)
                 if topo.ipv6:
                     await r.write(dns, "haic-dns", "record-add", d, name, "AAAA", "3600", topo.ipv6)
-            r.did("zone", f"zone {d}: NS {' '.join(topo.nameservers)}; @/www A {topo.ipv4}"
-                  + (f", AAAA {topo.ipv6}" if topo.ipv6 else ""))
+            # CAA: only Let's Encrypt may issue certificates for the domain
+            await r.write(dns, "haic-dns", "record-add", d, "@", "CAA", "3600", "0", "issue", "letsencrypt.org")
+            r.did("zone", f"zone {d}: NS {' '.join(topo.nameservers)}; @/www/* A {topo.ipv4}"
+                  + (f", AAAA {topo.ipv6}" if topo.ipv6 else "") + "; CAA letsencrypt.org")
         else:
             r.add("zone", "skipped", f"zone {d} exists – records left as they are")
 
