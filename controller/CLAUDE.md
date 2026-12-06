@@ -32,7 +32,13 @@ otherwise go unread in /var/mail/root.
 - Everything else (point releases, Docker, other repositories) stays
   manual: `package_updates` lists it; ask before installing.
 - After a kernel or libc update the server needs a reboot: haic-health
-  reports `reboot required` – plan it with the user, haic never reboots.
+  reports `reboot required` / `kernel` – plan it with the user, haic never
+  reboots.
+- `restart` in haic-health lists services that still run replaced
+  libraries (e.g. after an OpenSSL update; needrestart in list mode, it
+  restarts nothing). Restart them with `service_restart` after asking
+  (nginx, named, mariadb, php-fpm: a few seconds of interruption); others
+  (ssh, postfix, systemd units) are for the user or a reboot.
 
 ## Before you start
 

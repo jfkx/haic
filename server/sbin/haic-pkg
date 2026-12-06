@@ -10,7 +10,10 @@
 # Automatic updates (unattended-upgrades): Debian security updates only,
 # installed daily at HH:MM (default 04:30, lists refreshed an hour before);
 # Docker packages are never touched (an upgrade restarts all containers);
-# no automatic reboot – haic-health reports "reboot required". Errors are
+# no automatic reboot – haic-health reports "reboot required". needrestart is
+# installed in list-only mode: it never restarts anything, haic-health
+# reports services that still use replaced libraries and a pending kernel.
+# Errors are
 # mailed to root (shown in the daily summary). Test mode: HAIC_PKG_DRY_RUN=1
 # (non-root) prints the files instead of installing them.
 set -euo pipefail
@@ -27,6 +30,7 @@ fi
 UU_CONF=/etc/apt/apt.conf.d/52haic-unattended-upgrades
 UU_LOG=/var/log/unattended-upgrades/unattended-upgrades.log
 TIMER_DIR=/etc/systemd/system
+NR_CONF=/etc/needrestart/conf.d/50-haic.conf
 
 # Server-side audit trail: every write action goes to the journal (tag haic).
 audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
@@ -65,6 +69,16 @@ Unattended-Upgrade::SyslogEnable "true";
 EOF
 }
 
+render_nr_conf() {
+    cat <<'EOF'
+# Managed by haic-pkg (auto-updates): only list what needs a restart, never
+# restart services by itself (haic-health reports them).
+$nrconf{restart} = 'l';
+$nrconf{kernelhints} = 0;
+$nrconf{ucodehints} = 0;
+EOF
+}
+
 render_timer() { # <OnCalendar time HH:MM>
     printf '%s\n' "# Managed by haic-pkg (auto-updates)." "[Timer]" "OnCalendar=" "OnCalendar=*-*-* $1:00" "RandomizedDelaySec=10m"
 }
@@ -87,16 +101,27 @@ cmd_auto_updates() { # on [HH:MM] | off
     if [ "$dry_run" = 1 ]; then
         echo "### $UU_CONF"; render_uu_conf "$want"
         if [ "$want" = on ]; then
+            echo "### $NR_CONF"; render_nr_conf
             echo "### apt-daily-upgrade.timer.d/haic.conf"; render_timer "$time"
             echo "### apt-daily.timer.d/haic.conf"; render_timer "$lists"
         fi
         return 0
     fi
     audit "haic-pkg auto-updates $*"
-    if [ "$want" = on ] && ! dpkg-query -W -f='${db:Status-Abbrev}' unattended-upgrades 2>/dev/null | grep -q '^ii'; then
-        apt-get update -q
-        apt-get install -y -q -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef \
-            -o Dpkg::Options::=--force-confold -- unattended-upgrades
+    if [ "$want" = on ]; then
+        # needrestart's config first, so its apt hook never restarts anything
+        install -d -m 755 "${NR_CONF%/*}"
+        render_nr_conf > "$NR_CONF"
+        chmod 644 "$NR_CONF"
+        local p missing=()
+        for p in unattended-upgrades needrestart; do
+            dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^ii' || missing+=("$p")
+        done
+        if [ ${#missing[@]} -gt 0 ]; then
+            apt-get update -q
+            apt-get install -y -q -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef \
+                -o Dpkg::Options::=--force-confold -- "${missing[@]}"
+        fi
     fi
     local tmp
     tmp=$(mktemp)
