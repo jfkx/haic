@@ -16,6 +16,8 @@
 # Only what the server actually uses is checked (installed services,
 # existing certificates, sites, zones, databases).
 #
+# DNSSEC: signatures <7 days warn / <3 days crit; a zone with a DS at the
+# parent that does not validate is crit.
 # Thresholds: disk >85 % warn / >95 % crit; available RAM <10 % warn;
 # load >2×CPUs warn; certificates <21 days warn / <7 days crit; newest
 # database dump >36 h warn / >72 h crit.
@@ -57,6 +59,43 @@ if [ "$(id -u)" -ne 0 ] && [ -n "${HAIC_HEALTH_STATE_DIR:-}" ]; then
 fi
 
 audit() { [ "$test_mode" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
+# DNSSEC of a zone: signatures fresh, and with a DS at the parent the zone
+# must validate – a failing validation takes the domain offline (crit).
+dnssec_check() { # <zone>
+    local st policy exp ds val days lvl detail
+    st=$(/usr/local/sbin/haic-dns zone-dnssec-status "$1" 2>/dev/null || true)
+    policy=$(sed -n 's/^policy=//p' <<<"$st")
+    [ "$policy" = haic ] || [ "$policy" = insecure ] || return 0
+    exp=$(sed -n 's/^signature_expires=//p' <<<"$st")
+    ds=$(sed -n 's/^parent_ds=//p' <<<"$st")
+    val=$(sed -n 's/^validation=//p' <<<"$st")
+    if [[ $exp =~ ^[0-9]{14}$ ]]; then
+        days=$(( ($(date -u -d "${exp:0:8} ${exp:8:2}:${exp:10:2}:${exp:12:2}" +%s) - $(date +%s)) / 86400 ))
+    else
+        days=-1
+    fi
+    if [ "$ds" = none ] || [ -z "$ds" ]; then
+        lvl=ok
+        detail="signed, no DS at the parent yet (CDNSKEY $(grep -q '^cdnskey=.' <<<"$st" && echo published || echo "not yet published"))"
+        [ "$policy" = haic ] || detail="DNSSEC off, no DS at the parent"
+    elif [ "$ds" = "?" ]; then
+        lvl=warn
+        detail="DS at the parent unknown (resolvers disagree or fail)"
+    elif [ "$val" = "fully validated" ]; then
+        lvl=ok
+        detail="secure (DS key $ds)"
+        [ "$policy" = haic ] || detail="being turned off, DS key $ds still at the parent"
+    else
+        lvl=crit
+        detail="validation fails with DS key $ds: ${val:-no answer}"
+    fi
+    if [ "$policy" = haic ] || [ "$ds" != none ]; then
+        if [ "$days" -lt 3 ]; then lvl=crit; elif [ "$days" -lt 7 ] && [ "$lvl" = ok ]; then lvl=warn; fi
+        [ "$days" -lt 0 ] || detail+=", signatures valid $days days"
+    fi
+    out "$lvl" "dnssec:$1" "$detail"
+}
 
 run_checks() {
 
@@ -161,6 +200,7 @@ if [ -x /usr/local/sbin/haic-dns ] && [ -d /etc/bind/haic/zones.d ]; then
         zone=$(basename "$f" .conf)
         state=$(/usr/local/sbin/haic-dns zone-delegation "$zone" 2>/dev/null | sed -n 's/^delegated=//p' || true)
         out "$([ "$state" = yes ] && echo ok || echo warn)" "delegation:$zone" "${state:-unknown}"
+        dnssec_check "$zone"
     done
 fi
 
@@ -325,6 +365,7 @@ summary_text() { # checks output on stdin; prints the report body
     group_line cert: Certificates "all valid, $nearest" <<<"$checks"
     group_line site: Sites "all ok" <<<"$checks"
     group_line delegation: "DNS zones" "all delegated" <<<"$checks"
+    group_line dnssec: "DNSSEC zones" "all ok (signed; secure where the parent has the DS)" <<<"$checks"
     group_line backup: "Database dumps" "all fresh" <<<"$checks"
 
     printf '\nSystem:\n'

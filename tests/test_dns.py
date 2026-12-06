@@ -177,3 +177,44 @@ def test_secondary_rejects(args):
 def test_dry_run_ignored_for_setup_and_zone_del():
     assert run("setup").returncode == 2
     assert run("zone-del", "example.cz").returncode == 2
+
+
+def test_zone_add_signed_by_default():
+    res = run("zone-add", "example.cz", "ns1.example.net", "h@example.net")
+    assert res.returncode == 0, res.stderr
+    conf = res.stdout.split("--- example.cz.conf", 1)[1]
+    assert "dnssec-policy haic;" in conf and "inline-signing yes;" in conf
+    assert 'key-directory "/var/lib/bind/haic/keys";' in conf
+    assert conf.rstrip().endswith("};")
+
+
+def test_zone_add_no_dnssec():
+    res = run("zone-add", "example.cz", "ns1.example.net", "h@example.net", "--no-dnssec")
+    assert res.returncode == 0, res.stderr
+    assert "dnssec" not in res.stdout
+
+
+def test_zone_add_glue_with_no_dnssec():
+    res = run("zone-add", "example.cz", "ns1.example.cz", "h@example.net", "192.0.2.53", "--no-dnssec")
+    assert res.returncode == 0, res.stderr
+    assert "ns1\tIN\tA\t192.0.2.53" in res.stdout and "dnssec" not in res.stdout
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("zone-dnssec", "example.cz"),
+        ("zone-dnssec", "example.cz", "yes"),
+        ("zone-dnssec", "example.cz", "on", "x"),
+        ("zone-dnssec", "../x", "on"),
+        ("zone-dnssec-status",),
+        ("zone-dnssec-status", "example.cz", "x"),
+        ("zone-dnssec-status", "a b"),
+        ("dnssec-sync", "x"),
+        ("zone-add", "example.cz", "ns1.example.net", "h@example.net", "--dnssec"),
+        ("zone-add", "--no-dnssec"),
+    ],
+)
+def test_dnssec_rejects(args):
+    res = run(*args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)

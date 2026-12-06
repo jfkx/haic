@@ -5,7 +5,10 @@
 #   haic-dns setup
 #   haic-dns zone-list
 #   haic-dns zone-show <zone>
-#   haic-dns zone-add <zone> <primary-ns> <contact-email> [<ns-ip>...]
+#   haic-dns zone-add <zone> <primary-ns> <contact-email> [<ns-ip>...] [--no-dnssec]
+#   haic-dns zone-dnssec <zone> on|off
+#   haic-dns zone-dnssec-status <zone>
+#   haic-dns dnssec-sync                timer: tell bind whether the parent has the DS
 #   haic-dns zone-del <zone>
 #   haic-dns record-add <zone> <name> <type> <ttl> <value>...
 #   haic-dns record-del <zone> <name> <type> [<value>...]
@@ -25,6 +28,19 @@
 # are generated on the server and never printed. Records are changed via
 # nsupdate (key haic-ddns, localhost only); zones are never deleted, their
 # data is archived to /var/backups/haic/dns.
+#
+# DNSSEC (default for new zones): bind's dnssec-policy "haic" – one CSK
+# ECDSAP256SHA256 without rollover, NSEC3 without iterations and salt
+# (RFC 9276), inline signing (the zone file stays unsigned; dynamic updates
+# incl. ACME are signed as they come). bind publishes CDS/CDNSKEY; .cz
+# (CZ.NIC automatic keyset management) adds the DS by itself, other TLDs
+# need the DS at the registrar (zone-dnssec-status shows it). bind only acts
+# on the parent's DS when it knows about it – haic-dns-dnssec.timer checks
+# the DS at public resolvers hourly and tells bind (rndc dnssec -checkds).
+# "off" never just stops signing: the zone goes to policy "insecure", bind
+# publishes the DS delete (CDNSKEY 0 3 0 AA==) and keeps signing until the
+# parent has removed the DS – otherwise the domain would fail validation.
+# Keys: /var/lib/bind/haic/keys, copied to /var/backups/haic/dns/keys.
 #
 # Secondaries follow the primary through the catalog zone catalog.haic
 # (RFC 9432): each secondary is configured once to transfer catalog.haic with
@@ -47,6 +63,9 @@ BACKUPDIR=/var/backups/haic/dns
 CATALOG=catalog.haic
 KEYS=(haic-ddns haic-acme haic-xfr)
 SECONDARIES=$CONFDIR/secondaries
+DNSSEC_KEYS=$ZONEDIR/keys
+DNSSEC_UNIT=/etc/systemd/system/haic-dns-dnssec
+RESOLVERS=(1.1.1.1 8.8.8.8)
 
 # Dry run without touching the system – only for an unprivileged user (tests);
 # under sudo the uid is 0 and the variable is ignored.
@@ -203,7 +222,8 @@ regen_zones_conf() {
     install_file "$out" "$CONFDIR/zones.conf" root:bind 644
 }
 
-zone_stanza() { # <zone>
+zone_stanza() { # <zone> [<dnssec policy: haic|insecure|none>]
+    local policy=${2:-none}
     cat <<EOF
 // Managed by haic-dns – do not edit by hand.
 zone "$1" {
@@ -215,8 +235,90 @@ zone "$1" {
         grant haic-acme name _acme-challenge.$1. TXT;
     };
     allow-transfer { key haic-xfr; };
+EOF
+    if [ "$policy" != none ]; then
+        cat <<EOF
+    dnssec-policy $policy;
+    inline-signing yes;
+    key-directory "$DNSSEC_KEYS";
+EOF
+    fi
+    echo "};"
+}
+
+render_dnssec_policy() {
+    cat <<'EOF'
+// DNSSEC: one CSK without rollover, NSEC3 per RFC 9276 (no iterations, no salt).
+dnssec-policy "haic" {
+    keys { csk key-directory lifetime unlimited algorithm ecdsap256sha256; };
+    nsec3param iterations 0 optout no salt-length 0;
 };
 EOF
+}
+
+zone_policy() { # <zone> – dnssec policy in the zone's config (none if unsigned)
+    local p
+    p=$(sed -n 's/^[[:space:]]*dnssec-policy[[:space:]]\{1,\}\([a-z]*\);.*/\1/p' "$CONFDIR/zones.d/$1.conf" 2>/dev/null)
+    echo "${p:-none}"
+}
+
+# Writes the zone stanza with another policy, checks, reconfigures; restores on failure.
+set_zone_policy() { # <zone> <policy>
+    local zone=$1 conf="$CONFDIR/zones.d/$1.conf" old
+    old=$(mktemp)
+    cp -p "$conf" "$old"
+    backup "$conf"
+    # changing to inline signing: merge the journal into the zone file first
+    rndc sync -clean "$zone" >/dev/null 2>&1 || true
+    install_file "$(zone_stanza "$zone" "$2")"$'\n' "$conf" root:bind 644
+    if ! named-checkconf -z >/dev/null; then
+        named-checkconf -z || true
+        cp -p "$old" "$conf"
+        rm -f "$old"
+        fail "configuration check failed, zone $zone unchanged"
+    fi
+    rm -f "$old"
+    rndc reconfig
+}
+
+require_dnssec_setup() {
+    grep -q '^dnssec-policy "haic"' "$CONFDIR/haic.conf" 2>/dev/null && [ -d "$DNSSEC_KEYS" ] \
+        || fail "DNSSEC not set up yet – run: haic-dns setup"
+}
+
+# Keys never change (no rollover), so one copy is enough; new keys are copied
+# by setup, zone-dnssec and the hourly dnssec-sync.
+backup_keys() {
+    [ -d "$DNSSEC_KEYS" ] || return 0
+    install -d -m 700 "$BACKUPDIR" "$BACKUPDIR/keys"
+    local f
+    for f in "$DNSSEC_KEYS"/K*.key "$DNSSEC_KEYS"/K*.private; do
+        [ -e "$f" ] || continue
+        [ -e "$BACKUPDIR/keys/$(basename "$f")" ] || cp -p "$f" "$BACKUPDIR/keys/"
+    done
+}
+
+key_ids() { # <zone> – key tags bind uses for the zone
+    rndc dnssec -status "$1" 2>/dev/null | sed -n 's/^key: \([0-9]\{1,5\}\) .*/\1/p'
+}
+
+key_ds_state() { # <zone> <key id> – bind's view of the DS (hidden, rumoured, omnipresent, unretentive)
+    rndc dnssec -status "$1" 2>/dev/null \
+        | awk -v k="$2" '/^key: / { cur = ($2 == k) } cur && $1 == "-" && $2 == "ds:" { print $3; exit }'
+}
+
+parent_ds_tags() { # <zone> – key tags of the DS at the parent; "?" if unknown
+    # +cd: a bogus zone must still show its DS; only NOERROR counts (a
+    # SERVFAIL must never look like "no DS"), and both resolvers must agree.
+    local r out tags first="" n=0
+    for r in "${RESOLVERS[@]}"; do
+        out=$(dig +cd +time=3 +tries=2 @"$r" "$1" DS 2>/dev/null) || { echo "?"; return; }
+        grep -q 'status: NOERROR' <<<"$out" || { echo "?"; return; }
+        tags=$(awk '$1 !~ /^;/ && $4 == "DS" { print $5 }' <<<"$out" | sort -u | tr '\n' ' ')
+        if [ "$n" = 0 ]; then first=$tags; elif [ "$tags" != "$first" ]; then echo "?"; return; fi
+        n=$((n + 1))
+    done
+    echo "${first% }"
 }
 
 zone_file() { # <zone> <ns> <rname> <glue-name> <ip>...
@@ -339,6 +441,7 @@ cmd_setup() {
     install -d -o root -g bind -m 750 "$KEYDIR"
     install -d -o root -g bind -m 755 "$CONFDIR" "$CONFDIR/zones.d"
     install -d -o bind -g bind -m 775 "$ZONEDIR"
+    install -d -o bind -g bind -m 750 "$DNSSEC_KEYS"
     install -d -m 700 "$BACKUPDIR"
 
     local k tmp keys_conf=""
@@ -363,6 +466,8 @@ version IN TXT \"2\"
 
     install_file "// Managed by haic-dns – do not edit by hand.
 $keys_conf
+$(render_dnssec_policy)
+
 zone \"$CATALOG\" {
     type primary;
     file \"$ZONEDIR/$CATALOG.zone\";
@@ -408,10 +513,22 @@ include \"$CONFDIR/zones.conf\";
 
     rndc reconfig
     [ "$changed" = 0 ] || echo "bind reconfigured"
+
+    # The parent's DS is checked hourly on the server (see dnssec-sync).
+    printf '%s\n' "# Managed by haic-dns." "[Unit]" "Description=haic: tell bind whether the parent has the DS" "" \
+        "[Service]" "Type=oneshot" "ExecStart=/usr/local/sbin/haic-dns dnssec-sync" "LogLevelMax=notice" \
+        > "$DNSSEC_UNIT.service"
+    printf '%s\n' "# Managed by haic-dns." "[Unit]" "Description=haic: DNSSEC parent DS check" "" \
+        "[Timer]" "OnCalendar=hourly" "RandomizedDelaySec=10m" "" "[Install]" "WantedBy=timers.target" \
+        > "$DNSSEC_UNIT.timer"
+    systemctl daemon-reload
+    systemctl enable --now haic-dns-dnssec.timer >/dev/null 2>&1
+    backup_keys
     echo "--- status"
     echo "recursion: $(named-checkconf -p | awk '/recursion/ { gsub(/;/, ""); print $2; exit }')"
     echo "keys: ${KEYS[*]}"
     echo "zones: $(find "$CONFDIR/zones.d" -name '*.conf' | wc -l)"
+    echo "dnssec: policy haic, keys in $DNSSEC_KEYS, parent DS check hourly (haic-dns-dnssec.timer)"
 }
 
 cmd_zone_list() {
@@ -436,7 +553,12 @@ cmd_zone_show() {
 }
 
 cmd_zone_add() {
-    [ $# -ge 3 ] && [ $# -le 5 ] || die "usage: haic-dns zone-add <zone> <primary-ns> <contact-email> [<ns-ip>...]"
+    local policy=haic
+    if [ $# -ge 1 ] && [ "${!#}" = --no-dnssec ]; then
+        policy=none
+        set -- "${@:1:$#-1}"
+    fi
+    [ $# -ge 3 ] && [ $# -le 5 ] || die "usage: haic-dns zone-add <zone> <primary-ns> <contact-email> [<ns-ip>...] [--no-dnssec]"
     norm_zone "$1"
     local zone=$REPLY
     norm_host "$2"
@@ -469,7 +591,7 @@ cmd_zone_add() {
 
     local zdata stanza
     zdata=$(zone_file "$zone" "$ns" "$rname" "$glue" "$@")
-    stanza=$(zone_stanza "$zone")
+    stanza=$(zone_stanza "$zone" "$policy")
     if [ "$dry_run" = 1 ]; then
         printf '%s\n--- %s\n%s\n' "$zdata" "$zone.conf" "$stanza"
         return 0
@@ -477,6 +599,7 @@ cmd_zone_add() {
 
     require_tools
     require_setup
+    [ "$policy" = none ] || require_dnssec_setup
     lock
     [ ! -e "$CONFDIR/zones.d/$zone.conf" ] || fail "zone already exists: $zone"
     [ ! -e "$ZONEDIR/$zone.zone" ] || fail "zone file already exists: $ZONEDIR/$zone.zone"
@@ -514,7 +637,7 @@ zone $CATALOG.
 update add $(catalog_label "$zone").zones.$CATALOG. 0 IN PTR $zone.
 send
 "
-    echo "zone $zone added"
+    echo "zone $zone added (DNSSEC: $([ "$policy" = haic ] && echo "signed – the DS follows via CDNSKEY (.cz) or the registrar, see zone-dnssec-status" || echo off))"
     show_rrset "$zone." SOA
     show_rrset "$zone." NS
 }
@@ -546,7 +669,127 @@ send
     for f in "$ZONEDIR/$zone.zone" "$ZONEDIR/$zone.zone.jnl"; do
         [ -e "$f" ] && mv "$f" "$BACKUPDIR/$(basename "$f").$stamp"
     done
+    for f in "$ZONEDIR/$zone.zone.signed" "$ZONEDIR/$zone.zone.signed.jnl" "$ZONEDIR/$zone.zone.jbk"; do
+        [ -e "$f" ] && mv "$f" "$BACKUPDIR/$(basename "$f").$stamp"
+    done
+    if compgen -G "$DNSSEC_KEYS/K$zone.+*" >/dev/null; then
+        tar -C "$DNSSEC_KEYS" -czf "$BACKUPDIR/keys-$zone.$stamp.tar.gz" $(cd "$DNSSEC_KEYS" && ls "K$zone."+*)
+        chmod 600 "$BACKUPDIR/keys-$zone.$stamp.tar.gz"
+        rm -f "$DNSSEC_KEYS/K$zone."+*
+        echo "DNSSEC keys archived in $BACKUPDIR/keys-$zone.$stamp.tar.gz"
+    fi
     echo "zone $zone removed, data archived in $BACKUPDIR (*.$stamp)"
+    local ds
+    ds=$(parent_ds_tags "$zone")
+    if [ -n "$ds" ] && [ "$ds" != "?" ]; then
+        echo "WARNING: the parent still has a DS for $zone (key $ds) – validating resolvers will fail for it until the DS is removed at the registrar"
+    fi
+}
+
+cmd_zone_dnssec() {
+    [ $# -eq 2 ] || die "usage: haic-dns zone-dnssec <zone> on|off"
+    norm_zone "$1"
+    local zone=$REPLY want=$2
+    case "$want" in on|off) ;; *) die "expected on or off: $want" ;; esac
+    [ "$dry_run" = 0 ] || die "zone-dnssec has no dry run"
+    require_tools
+    require_setup
+    require_dnssec_setup
+    lock
+    [ -f "$CONFDIR/zones.d/$zone.conf" ] || fail "zone not managed by haic: $zone"
+    local cur
+    cur=$(zone_policy "$zone")
+    if [ "$want" = on ]; then
+        [ "$cur" != haic ] || { echo "zone $zone: DNSSEC already on"; return 0; }
+        set_zone_policy "$zone" haic
+        local i
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            [ -n "$(key_ids "$zone")" ] && break
+            sleep 1
+        done
+        backup_keys
+        echo "zone $zone: DNSSEC on (key $(key_ids "$zone" | tr '\n' ' '))"
+        echo "bind publishes CDS/CDNSKEY within a few hours; .cz adds the DS by itself after its acceptance period, other TLDs: give the DS from zone-dnssec-status to the registrar"
+        return 0
+    fi
+    [ "$cur" = haic ] || { echo "zone $zone: DNSSEC not on (policy $cur)"; return 0; }
+    # bind must know about a DS at the parent, or "insecure" would drop the keys at once.
+    local ds k
+    ds=$(parent_ds_tags "$zone")
+    [ "$ds" != "?" ] || fail "cannot determine the DS at the parent (resolvers disagree or fail) – try again later"
+    for k in $ds; do
+        if key_ids "$zone" | grep -qx "$k" && [ "$(key_ds_state "$zone" "$k")" != omnipresent ]; then
+            rndc dnssec -checkds -key "$k" published "$zone" >/dev/null
+        fi
+    done
+    set_zone_policy "$zone" insecure
+    if [ -n "$ds" ]; then
+        echo "zone $zone: DNSSEC being turned off – the DS delete (CDNSKEY 0 3 0 AA==) is published;"
+        echo "the zone stays signed until the parent removed the DS (.cz: automatically; other TLDs: remove it at the registrar)"
+    else
+        echo "zone $zone: DNSSEC off (no DS at the parent)"
+    fi
+}
+
+cmd_zone_dnssec_status() {
+    [ $# -eq 1 ] || die "usage: haic-dns zone-dnssec-status <zone>"
+    norm_zone "$1"
+    local zone=$REPLY
+    [ "$dry_run" = 0 ] || die "zone-dnssec-status has no dry run"
+    require_tools
+    require_setup
+    [ -f "$CONFDIR/zones.d/$zone.conf" ] || fail "zone not managed by haic: $zone"
+    local policy ds k
+    policy=$(zone_policy "$zone")
+    echo "policy=$policy"
+    [ "$policy" != none ] || return 0
+    for k in $(key_ids "$zone"); do
+        echo "key.$k.ds_state=$(key_ds_state "$zone" "$k")"
+    done
+    echo "cdnskey=$(dig +short +norec @127.0.0.1 "$zone" CDNSKEY | head -n 2 | tr '\n' ' ')"
+    ds=$(parent_ds_tags "$zone")
+    echo "parent_ds=${ds:-none}"
+    local f
+    for f in "$DNSSEC_KEYS/K$zone."+*.key; do
+        [ -e "$f" ] || continue
+        grep -q ' 257 ' "$f" || continue
+        echo "ds_record=$(dnssec-dsfromkey -2 "$f" 2>/dev/null | sed 's/[[:space:]]\{1,\}/ /g')"
+    done
+    if [ -n "$ds" ] && [ "$ds" != "?" ]; then
+        echo "validation=$(delv +time=5 @"${RESOLVERS[0]}" "$zone" SOA 2>&1 | head -n 1 | sed 's/^; //')"
+    fi
+    echo "signature_expires=$(dig +dnssec +norec @127.0.0.1 "$zone" SOA | awk '$4 == "RRSIG" && $5 == "SOA" { print $9; exit }')"
+}
+
+# Hourly (haic-dns-dnssec.timer): tells bind when the parent's DS appeared or
+# disappeared, so key states (and the way to "insecure") follow the parent.
+cmd_dnssec_sync() {
+    [ $# -eq 0 ] || die "usage: haic-dns dnssec-sync"
+    [ "$dry_run" = 0 ] || die "dnssec-sync has no dry run"
+    require_tools
+    require_setup
+    [ -d "$DNSSEC_KEYS" ] || return 0
+    lock
+    backup_keys
+    local f zone policy ds k state
+    for f in "$CONFDIR"/zones.d/*.conf; do
+        [ -e "$f" ] || continue
+        zone=$(basename "$f" .conf)
+        policy=$(zone_policy "$zone")
+        [ "$policy" != none ] || continue
+        ds=$(parent_ds_tags "$zone")
+        [ "$ds" != "?" ] || continue
+        for k in $(key_ids "$zone"); do
+            state=$(key_ds_state "$zone" "$k")
+            if grep -qwx "$k" <<<"$(tr ' ' '\n' <<<"$ds")"; then
+                if [ "$state" = hidden ] || [ "$state" = rumoured ]; then
+                    rndc dnssec -checkds -key "$k" published "$zone" >/dev/null && audit "haic-dns dnssec-sync $zone key $k: DS published at the parent"
+                fi
+            elif [ "$state" = omnipresent ] || [ "$state" = unretentive ]; then
+                rndc dnssec -checkds -key "$k" withdrawn "$zone" >/dev/null && audit "haic-dns dnssec-sync $zone key $k: DS withdrawn at the parent"
+            fi
+        done
+    done
 }
 
 cmd_record() { # add|del <zone> <name> <type> ...
@@ -702,16 +945,19 @@ cmd_zone_delegation() {
     echo "delegated=$state"
 }
 
-[ $# -ge 1 ] || die "usage: haic-dns setup|zone-list|zone-show|zone-add|zone-del|record-add|record-del|secondary-list|secondary-add|secondary-del|secondary-status|zone-delegation ..."
+[ $# -ge 1 ] || die "usage: haic-dns setup|zone-list|zone-show|zone-add|zone-del|zone-dnssec|zone-dnssec-status|dnssec-sync|record-add|record-del|secondary-list|secondary-add|secondary-del|secondary-status|zone-delegation ..."
 action=$1
 shift
-case "$action" in setup|zone-add|zone-del|record-add|record-del|secondary-add|secondary-del) audit "haic-dns $action $*" ;; esac
+case "$action" in setup|zone-add|zone-del|zone-dnssec|record-add|record-del|secondary-add|secondary-del) audit "haic-dns $action $*" ;; esac
 case "$action" in
     setup)      cmd_setup "$@" ;;
     zone-list)  cmd_zone_list "$@" ;;
     zone-show)  cmd_zone_show "$@" ;;
     zone-add)   cmd_zone_add "$@" ;;
     zone-del)   cmd_zone_del "$@" ;;
+    zone-dnssec)        cmd_zone_dnssec "$@" ;;
+    zone-dnssec-status) cmd_zone_dnssec_status "$@" ;;
+    dnssec-sync)        cmd_dnssec_sync "$@" ;;
     record-add) cmd_record add "$@" ;;
     record-del) cmd_record del "$@" ;;
     secondary-list)   cmd_secondary_list "$@" ;;

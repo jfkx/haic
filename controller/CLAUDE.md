@@ -118,6 +118,27 @@ otherwise go unread in /var/mail/root.
   `dns_secondary_status` compares serials. Add the secondary's NS record to a
   zone only once it serves that zone (`ok` in the status).
 
+### DNSSEC
+- New zones are signed by default (`dns_zone_add dnssec=true`; existing
+  zones: `dns_zone_dnssec enabled=true` after asking). One ECDSA key, no
+  rollover, NSEC3; signing, dynamic updates and re-signing are automatic,
+  secondaries receive the signed zone.
+- The DS at the parent: .cz – CZ.NIC adds it by itself from the published
+  CDNSKEY after its acceptance period (about a week, all name servers must
+  agree) and emails the holder; other TLDs – the user gives `ds_record`
+  from `dns_dnssec_status` to the registrar. Until then the zone is signed
+  but not "secure" – harmless.
+- Turning DNSSEC off (`enabled=false`) is a transition of days: the DS
+  delete is published, the zone stays signed until the parent has removed
+  the DS. Never remove signing any other way, and before deleting a zone
+  or moving a domain away, turn DNSSEC off and wait until `parent_ds=none`
+  – a DS without signatures takes the domain offline for validating
+  resolvers. Ask first.
+- `health_check` shows `dnssec:<zone>`; crit = the zone does not validate
+  although the parent has a DS (urgent), or signatures about to expire.
+- Keys are in /var/lib/bind/haic/keys and copied to
+  /var/backups/haic/dns/keys – never print or move them.
+
 ## Certificates (role acme, same server as dns-primary)
 
 1. `cert_setup` once (after `dns_setup`): certbot credentials for the

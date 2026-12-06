@@ -21,7 +21,7 @@ Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on De
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
-dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
+dns_zone_dnssec, dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
 site_add/tls/subdomains/delete/php_limits/purge,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban, account_create/delete, alerts_set/remove/test/summary;
@@ -258,20 +258,49 @@ async def dns_zone_show(server: str, zone: str) -> str:
 
 @write_tool(WRITE)
 async def dns_zone_add(
-    server: str, zone: str, primary_ns: str, contact: str, ns_addresses: list[str] | None = None
+    server: str, zone: str, primary_ns: str, contact: str, ns_addresses: list[str] | None = None,
+    dnssec: bool = True,
 ) -> str:
     """Create a primary zone: SOA + NS, named-checkzone/named-checkconf,
     load and add to the catalog zone (rolled back on failure). contact =
     SOA e-mail. ns_addresses: IPv4/IPv6 of the primary NS, only if it lies
-    inside the new zone (glue). Add further records with dns_record_add."""
+    inside the new zone (glue). Add further records with dns_record_add.
+    dnssec (default on): the zone is signed automatically; the DS reaches
+    the parent via CDNSKEY (.cz) or the registrar – see dns_dnssec_status."""
     args = ["zone-add", zone, primary_ns, contact, *(ns_addresses or [])]
+    if not dnssec:
+        args.append("--no-dnssec")
     return _text(await _helper(server, "haic-dns", *args))
+
+
+@write_tool(WRITE)
+async def dns_zone_dnssec(server: str, zone: str, enabled: bool) -> str:
+    """DNSSEC of a zone on/off. On: signing starts at once (risk-free until
+    the parent has a DS); bind publishes CDS/CDNSKEY, .cz adds the DS by
+    itself after its acceptance period, other TLDs need the DS from
+    dns_dnssec_status at the registrar. Off is a transition, not a switch:
+    the DS delete is published and the zone stays signed until the parent
+    removed the DS (days) – turning it off any other way would break the
+    domain. Ask before turning it off."""
+    return _text(await _helper(server, "haic-dns", "zone-dnssec", zone, "on" if enabled else "off"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def dns_dnssec_status(server: str, zone: str) -> str:
+    """DNSSEC state of a zone (key=value): policy (haic = signed, insecure =
+    being turned off, none), bind's view of the DS per key, the published
+    CDNSKEY, the DS at the parent (key tags; none / ? = unknown), ds_record
+    to give a registrar (non-.cz), validation through a public resolver and
+    the signature expiry."""
+    return _text(await _helper(server, "haic-dns", "zone-dnssec-status", zone))
 
 
 @write_tool(DESTRUCTIVE)
 async def dns_zone_delete(server: str, zone: str) -> str:
     """Remove a zone from the server and the catalog zone – it stops being
-    served. Data is not deleted but archived to /var/backups/haic/dns."""
+    served. Data and DNSSEC keys are not deleted but archived to
+    /var/backups/haic/dns. A signed zone whose DS is still at the parent
+    should be turned off with dns_zone_dnssec first (check dns_dnssec_status)."""
     return _text(await _helper(server, "haic-dns", "zone-del", zone))
 
 
