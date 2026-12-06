@@ -55,17 +55,75 @@ The first run creates the repository `/backup/restic/<user>/haic`.
 ## 3. Retention and checks (on the backup host)
 
 Retention needs delete rights, which the haic server does not have. It runs
-here, directly on the repository directory:
+here, directly on the repository directory, with the official restic image.
+The container runs the `restic` command itself. Use the same restic version
+as the haic servers (Debian 13: 0.18.0).
 
 ```sh
-# /root/restic-<user>.pass contains RESTIC_PASSWORD (chmod 600)
-export RESTIC_REPOSITORY=/backup/restic/<user>/haic RESTIC_PASSWORD_FILE=/root/restic-<user>.pass
-restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
-restic check --read-data-subset=5%
+# RESTIC_PASSWORD of the haic server (from its /etc/haic/backup.conf):
+install -m 600 /dev/null /root/restic-owl.pass && $EDITOR /root/restic-owl.pass
+
+# try it by hand
+docker run --rm -v /backup/restic:/data -v /root/restic-owl.pass:/pass:ro \
+  -e RESTIC_REPOSITORY=/data/owl/haic -e RESTIC_PASSWORD_FILE=/pass \
+  restic/restic:0.18.0 snapshots
 ```
 
-Run it daily from a timer, outside the backup time of the haic servers
-(they back up at 03:45 by default), e.g. at 12:00. Run `check` weekly.
+Daily retention and a weekly check as systemd units on the backup host. The
+repository is locked while they run, so keep them away from the backup time
+of the haic servers (03:45 by default):
+
+```ini
+# /etc/systemd/system/restic-owl-prune.service
+[Unit]
+Description=restic retention of the owl repository
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker run --rm -v /backup/restic:/data -v /root/restic-owl.pass:/pass:ro \
+  -e RESTIC_REPOSITORY=/data/owl/haic -e RESTIC_PASSWORD_FILE=/pass \
+  restic/restic:0.18.0 --no-cache forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
+```
+
+```ini
+# /etc/systemd/system/restic-owl-prune.timer
+[Timer]
+OnCalendar=*-*-* 12:00
+[Install]
+WantedBy=timers.target
+```
+
+```ini
+# /etc/systemd/system/restic-owl-check.service   (5%% = 5 % of the data, systemd escaping)
+[Unit]
+Description=restic check of the owl repository
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker run --rm -v /backup/restic:/data -v /root/restic-owl.pass:/pass:ro \
+  -e RESTIC_REPOSITORY=/data/owl/haic -e RESTIC_PASSWORD_FILE=/pass \
+  restic/restic:0.18.0 --no-cache check --read-data-subset=5%%
+```
+
+```ini
+# /etc/systemd/system/restic-owl-check.timer
+[Timer]
+OnCalendar=Sun *-*-* 13:00
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl daemon-reload
+systemctl enable --now restic-owl-prune.timer restic-owl-check.timer
+systemctl start restic-owl-prune.service && journalctl -u restic-owl-prune.service -n 20
+```
+
+Prune rewrites files in the repository. If rest-server does not run as
+root (the official image does), add `--user <uid>:<gid>` of rest-server to
+`docker run`, so rest-server can still read them.
+
+For a second haic server, repeat with its user and password file. The
+append-only guarantee holds only as long as nobody on the haic servers can
+reach this host with delete rights: prune runs here, never there.
 
 ## 4. Restore
 
