@@ -4,11 +4,29 @@
 # Usage: haic-pkg status
 #        haic-pkg updates
 #        haic-pkg install <package>...
+#        haic-pkg auto-updates-status
+#        haic-pkg auto-updates on [HH:MM] | off
+#
+# Automatic updates (unattended-upgrades): Debian security updates only,
+# installed daily at HH:MM (default 04:30, lists refreshed an hour before);
+# Docker packages are never touched (an upgrade restarts all containers);
+# no automatic reboot – haic-health reports "reboot required". Errors are
+# mailed to root (shown in the daily summary). Test mode: HAIC_PKG_DRY_RUN=1
+# (non-root) prints the files instead of installing them.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
 
 die() { echo "haic-pkg: $*" >&2; exit 2; }
+
+dry_run=0
+if [ "$(id -u)" -ne 0 ] && [ "${HAIC_PKG_DRY_RUN:-}" = 1 ]; then
+    dry_run=1
+fi
+
+UU_CONF=/etc/apt/apt.conf.d/52haic-unattended-upgrades
+UU_LOG=/var/log/unattended-upgrades/unattended-upgrades.log
+TIMER_DIR=/etc/systemd/system
 
 # Server-side audit trail: every write action goes to the journal (tag haic).
 audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
@@ -18,7 +36,113 @@ ALLOWED_RE='^(nginx|nginx-common|libnginx-mod-[a-z0-9-]+|bind9|bind9-utils|bind9
 # Patterns for the status listing.
 STATUS_PATTERNS=('nginx*' 'libnginx-mod-*' 'php*' 'bind9*' 'mariadb-*' 'certbot' 'python3-certbot*' 'composer' 'fail2ban')
 
-[ $# -ge 1 ] || die "usage: haic-pkg status|updates|install <pkg>..."
+render_uu_conf() { # <on|off>
+    local run=0
+    [ "$1" = off ] || run=1
+    cat <<EOF
+// Managed by haic-pkg (auto-updates) – do not edit by hand.
+APT::Periodic::Update-Package-Lists "$run";
+APT::Periodic::Unattended-Upgrade "$run";
+APT::Periodic::AutocleanInterval "7";
+
+// Debian security updates only (replaces the package's default origins).
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Origins-Pattern {
+    "origin=Debian,codename=\${distro_codename}-security,label=Debian-Security";
+};
+// An upgrade of Docker restarts every container – never automatic.
+#clear Unattended-Upgrade::Package-Blacklist;
+Unattended-Upgrade::Package-Blacklist {
+    "docker";
+    "containerd";
+    "runc";
+};
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Mail "root";
+Unattended-Upgrade::MailReport "only-on-error";
+Unattended-Upgrade::SyslogEnable "true";
+EOF
+}
+
+render_timer() { # <OnCalendar time HH:MM>
+    printf '%s\n' "# Managed by haic-pkg (auto-updates)." "[Timer]" "OnCalendar=" "OnCalendar=*-*-* $1:00" "RandomizedDelaySec=10m"
+}
+
+uu_state() { # on|off as configured by haic
+    if grep -qs '^APT::Periodic::Unattended-Upgrade "1";' "$UU_CONF"; then echo on; else echo off; fi
+}
+
+cmd_auto_updates() { # on [HH:MM] | off
+    local want=${1:-} time=${2:-04:30}
+    case "$want" in
+        on)  [ $# -le 2 ] || die "usage: haic-pkg auto-updates on [HH:MM] | off"
+             [[ $time =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "invalid time: $time (HH:MM)" ;;
+        off) [ $# -eq 1 ] || die "usage: haic-pkg auto-updates on [HH:MM] | off" ;;
+        *)   die "usage: haic-pkg auto-updates on [HH:MM] | off" ;;
+    esac
+    # package lists an hour before the upgrade
+    local h=$((10#${time%:*})) lists
+    lists=$(printf '%02d:%s' $(( (h + 23) % 24 )) "${time#*:}")
+    if [ "$dry_run" = 1 ]; then
+        echo "### $UU_CONF"; render_uu_conf "$want"
+        if [ "$want" = on ]; then
+            echo "### apt-daily-upgrade.timer.d/haic.conf"; render_timer "$time"
+            echo "### apt-daily.timer.d/haic.conf"; render_timer "$lists"
+        fi
+        return 0
+    fi
+    audit "haic-pkg auto-updates $*"
+    if [ "$want" = on ] && ! dpkg-query -W -f='${db:Status-Abbrev}' unattended-upgrades 2>/dev/null | grep -q '^ii'; then
+        apt-get update -q
+        apt-get install -y -q -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold -- unattended-upgrades
+    fi
+    local tmp
+    tmp=$(mktemp)
+    render_uu_conf "$want" > "$tmp"
+    install -o root -g root -m 644 "$tmp" "$UU_CONF"
+    rm -f "$tmp"
+    # apt must accept it and use only the security origin
+    if ! apt-config dump >/dev/null 2>&1; then
+        rm -f "$UU_CONF"
+        echo "haic-pkg: apt rejected the configuration, removed" >&2
+        exit 1
+    fi
+    local t
+    for t in apt-daily-upgrade apt-daily; do
+        if [ "$want" = on ]; then
+            install -d -m 755 "$TIMER_DIR/$t.timer.d"
+            if [ "$t" = apt-daily ]; then render_timer "$lists"; else render_timer "$time"; fi > "$TIMER_DIR/$t.timer.d/haic.conf"
+        else
+            rm -f "$TIMER_DIR/$t.timer.d/haic.conf"
+        fi
+    done
+    systemctl daemon-reload
+    if [ "$want" = on ]; then
+        systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
+        echo "automatic security updates on: daily at $time (lists at $lists), Debian-Security only, Docker excluded, no automatic reboot"
+    else
+        echo "automatic updates off"
+    fi
+    cmd_auto_updates_status
+}
+
+cmd_auto_updates_status() {
+    echo "auto_updates=$(uu_state)"
+    echo "package=$(dpkg-query -W -f='${Version}' unattended-upgrades 2>/dev/null || echo none)"
+    echo "origins=$(apt-config dump 2>/dev/null | sed -n 's/^Unattended-Upgrade::Origins-Pattern:: "\(.*\)";$/\1/p' | tr '\n' ' ')"
+    echo "next_run=$(systemctl show -p NextElapseUSecRealtime --value apt-daily-upgrade.timer 2>/dev/null || true)"
+    if [ -f "$UU_LOG" ]; then
+        echo "last_run=$(grep 'Starting unattended upgrades script' "$UU_LOG" | tail -n 1 | cut -c1-19)"
+        echo "last_installed=$(grep 'Packages that will be upgraded:' "$UU_LOG" | tail -n 1 | sed 's/.*upgraded: //' | cut -c1-300)"
+        echo "last_errors=$(awk '/Starting unattended upgrades script/ { e = 0 } / ERROR / { e++ } END { print e + 0 }' "$UU_LOG")"
+    else
+        echo "last_run=never"
+    fi
+}
+
+[ $# -ge 1 ] || die "usage: haic-pkg status|updates|install <pkg>...|auto-updates-status|auto-updates on [HH:MM]|off"
 action=$1
 shift
 
@@ -46,6 +170,13 @@ case "$action" in
             -o Dpkg::Options::=--force-confdef \
             -o Dpkg::Options::=--force-confold \
             -- "$@"
+        ;;
+    auto-updates)
+        cmd_auto_updates "$@"
+        ;;
+    auto-updates-status)
+        [ $# -eq 0 ] || die "usage: haic-pkg auto-updates-status"
+        cmd_auto_updates_status
         ;;
     *)
         die "action not allowed: $action"

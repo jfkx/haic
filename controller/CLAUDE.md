@@ -23,6 +23,17 @@ are secrets: never repeat them, never write them into the notes;
 including failed sudo attempts and root's mail (subjects), which would
 otherwise go unread in /var/mail/root.
 
+## Updates
+
+- `auto_updates_set enabled=true` (after asking; default 04:30 server time):
+  Debian security updates install themselves daily – only Debian-Security,
+  never Docker (an upgrade would restart every container, the controller
+  included), no automatic reboot. `auto_updates_status` shows the last run.
+- Everything else (point releases, Docker, other repositories) stays
+  manual: `package_updates` lists it; ask before installing.
+- After a kernel or libc update the server needs a reboot: haic-health
+  reports `reboot required` – plan it with the user, haic never reboots.
+
 ## Before you start
 
 1. Read the instance notes: `$HAIC_CONFIG/notes.md` (the MCP server also

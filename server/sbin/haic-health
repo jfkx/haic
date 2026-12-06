@@ -121,6 +121,26 @@ cpus=$(nproc)
 load=$(cut -d' ' -f2 /proc/loadavg)        # 5-minute average
 out "$(awk -v l="$load" -v c="$cpus" 'BEGIN { print (l > 2 * c) ? "warn" : "ok" }')" load "${load} (5 min) on ${cpus} CPUs"
 
+# automatic security updates (haic-pkg auto-updates): they must keep running
+UU_CONF=/etc/apt/apt.conf.d/52haic-unattended-upgrades
+UU_LOG=/var/log/unattended-upgrades/unattended-upgrades.log
+if grep -qs '^APT::Periodic::Unattended-Upgrade "1";' "$UU_CONF"; then
+    last=$(grep -s 'Starting unattended upgrades script' "$UU_LOG" | tail -n 1 | cut -c1-19 || true)
+    if [ -z "$last" ]; then
+        out ok auto-updates "on, no run yet"
+    else
+        age=$(( ($(date +%s) - $(date -d "$last" +%s)) / 86400 ))
+        errors=$(awk '/Starting unattended upgrades script/ { e = 0 } / ERROR / { e++ } END { print e + 0 }' "$UU_LOG")
+        if [ "$age" -gt 3 ]; then
+            out warn auto-updates "last run $age days ago ($last)"
+        elif [ "$errors" -gt 0 ]; then
+            out warn auto-updates "last run $last had $errors errors (see $UU_LOG)"
+        else
+            out ok auto-updates "on, last run $last"
+        fi
+    fi
+fi
+
 if [ -e /run/reboot-required ]; then
     out warn reboot "reboot required ($(tr '\n' ' ' < /run/reboot-required.pkgs 2>/dev/null | head -c 200))"
 else
@@ -369,7 +389,7 @@ summary_text() { # checks output on stdin; prints the report body
     group_line backup: "Database dumps" "all fresh" <<<"$checks"
 
     printf '\nSystem:\n'
-    awk -F'\t' '$2 == "disk" || $2 == "memory" || $2 == "load" || $2 == "reboot" { printf "• %s: %s\n", $2, $3 }' <<<"$checks"
+    awk -F'\t' '$2 == "disk" || $2 == "memory" || $2 == "load" || $2 == "reboot" || $2 == "auto-updates" { printf "• %s: %s\n", $2, $3 }' <<<"$checks"
     if [ "$test_mode" = 1 ]; then
         [ -z "${HAIC_HEALTH_ACTIONS:-}" ] || format_actions < "$HAIC_HEALTH_ACTIONS"
         return 0
@@ -380,6 +400,15 @@ summary_text() { # checks output on stdin; prints the report body
     upd=$(apt-get -s -q upgrade 2>/dev/null | grep -c '^Inst' || true)
     sec=$(apt-get -s -q upgrade 2>/dev/null | grep '^Inst' | grep -c -- '-security' || true)
     printf '• updates pending: %s (%s security)\n' "$upd" "$sec"
+    if grep -qs '^APT::Periodic::Unattended-Upgrade "1";' /etc/apt/apt.conf.d/52haic-unattended-upgrades; then
+        local since inst
+        since=$(date -d '24 hours ago' '+%Y-%m-%d %H:%M')
+        inst=$(awk -v s="$since" 'substr($0, 1, 16) >= s && /Packages that will be upgraded:/ { sub(/.*upgraded: /, ""); printf "%s ", $0 }' \
+            /var/log/unattended-upgrades/unattended-upgrades.log 2>/dev/null | cut -c1-300)
+        printf '• security updates installed in 24 h: %s\n' "${inst:-none}"
+    else
+        printf '• auto-updates: off\n'
+    fi
     if command -v fail2ban-client >/dev/null && [ -f /var/log/fail2ban.log ]; then
         local since bans banned
         since=$(date -d '24 hours ago' '+%Y-%m-%d %H:%M')
