@@ -23,6 +23,25 @@ are secrets: never repeat them, never write them into the notes;
 including failed sudo attempts and root's mail (subjects), which would
 otherwise go unread in /var/mail/root.
 
+## Backups (off-site)
+
+- `backup_setup <server> https://<backup-host>/`: encrypted restic backups,
+  daily at 03:45 (after the 03:15 database dump), pushed to a rest-server in
+  append-only mode. The server can add snapshots, never delete them;
+  retention runs on the backup host (docs/backup-server.md in the haic
+  repository).
+- The passwords are generated on the server in /etc/haic/backup.conf and
+  are **never** shown, read or written into notes. The user copies them to
+  the backup host and a password manager by hand. Remind them: without
+  RESTIC_PASSWORD the backups are lost.
+- `backup_run` (the first run creates the repository), `backup_status`,
+  `backup_snapshots`.
+- `backup_restore <snapshot|latest> <path>` restores into
+  /var/backups/haic/restore/<time>/, never in place. Put data back with
+  the matching tool (a dump: copy it to /var/backups/haic/db, then
+  `db_restore`) – ask first.
+- haic-health `backup`: warn after 36 h without a snapshot, crit after 72 h.
+
 ## Updates
 
 - `auto_updates_set enabled=true` (after asking; default 04:30 server time):

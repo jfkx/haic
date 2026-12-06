@@ -24,7 +24,8 @@ Write tools: helpers_update, package_install, auto_updates_set, firewall_*, dns_
 dns_zone_dnssec, dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
 site_add/tls/subdomains/delete/php_limits/purge,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
-guard_setup/unban, account_create/delete, alerts_set/remove/test/summary;
+guard_setup/unban, account_create/delete, alerts_set/remove/test/summary,
+backup_setup/run/restore/disable;
 all others are read-only.
 """
 
@@ -749,6 +750,56 @@ async def alerts_remove(server: str, channel: str) -> str:
     """Remove an alert channel (ntfy or discord); with no channel left the
     hourly timer is stopped."""
     return _text(await _helper(server, "haic-health", "alerts-remove", channel))
+
+
+@write_tool(WRITE)
+async def backup_setup(server: str, url: str, user: str | None = None, time: str = "03:45") -> str:
+    """Set up encrypted off-site backups (restic) of a server to a rest-server
+    in append-only mode (the server can add snapshots, never delete them).
+    url: https://backup-host[/prefix]; user: rest-server user (default: the
+    server's short hostname); time: daily HH:MM (after the 03:15 database
+    dump). Generates the rest-server and repository passwords on the server
+    (/etc/haic/backup.conf, root only) – they are never shown: the admin
+    copies them to the backup host and a password manager by hand
+    (docs/backup-server.md). Then backup_run creates the repository."""
+    args = ["setup", url, user or "-", time]
+    return _text(await _helper(server, "haic-backup", *args, timeout=600))
+
+
+@write_tool(WRITE)
+async def backup_run(server: str) -> str:
+    """Run a backup now (also initializes the repository on the first run)."""
+    return _text(await _helper(server, "haic-backup", "run", timeout=3600))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def backup_status(server: str) -> str:
+    """Backup configuration and the last run (key=value): repository, user,
+    schedule, last success, last snapshot, files, data added, last error.
+    Never shows credentials."""
+    return _text(await _helper(server, "haic-backup", "status"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def backup_snapshots(server: str) -> str:
+    """The last 30 snapshots in the backup repository."""
+    return _text(await _helper(server, "haic-backup", "snapshots", timeout=300))
+
+
+@write_tool(WRITE)
+async def backup_restore(server: str, snapshot: str, path: str) -> str:
+    """Restore a path from a snapshot ("latest" or an id from
+    backup_snapshots) – never in place: into /var/backups/haic/restore/<time>/
+    on the server. path: absolute, inside the backed-up set (e.g.
+    /srv/www/<site>/web, /var/backups/haic/db/<dump>.sql.gz). Then put it back
+    with the right tool (e.g. db_restore for a dump) – ask first."""
+    return _text(await _helper(server, "haic-backup", "restore", snapshot, path, timeout=3600))
+
+
+@write_tool(WRITE)
+async def backup_disable(server: str) -> str:
+    """Stop the daily backup timer (configuration and credentials are kept)."""
+    return _text(await _helper(server, "haic-backup", "disable"))
 
 
 @write_tool(WRITE)
