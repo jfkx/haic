@@ -20,7 +20,7 @@ BASE_INSTRUCTIONS = """\
 Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on Debian 13.
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
-Write tools: helpers_update, package_install, firewall_*, dns_setup, dns_zone_add/delete,
+Write tools: helpers_update, package_install, auto_updates_set, firewall_*, dns_setup, dns_zone_add/delete,
 dns_zone_dnssec, dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
 site_add/tls/subdomains/delete/php_limits/purge,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
@@ -174,6 +174,14 @@ async def package_updates(server: str) -> str:
 
 
 @mcp.tool(annotations=READ_ONLY)
+async def auto_updates_status(server: str) -> str:
+    """Automatic security updates (key=value): on/off, origins (only
+    Debian-Security), next run, last run, last installed packages, errors
+    of the last run."""
+    return _text(await _helper(server, "haic-pkg", "auto-updates-status"))
+
+
+@mcp.tool(annotations=READ_ONLY)
 async def listening_ports(server: str) -> str:
     """Listening TCP/UDP sockets and processes (ss -tulpn). Columns: protocol,
     state, recv-q, send-q, local address:port, peer address, process."""
@@ -233,6 +241,18 @@ async def package_install(server: str, packages: list[str]) -> str:
     if not packages:
         raise ToolError("no packages given")
     return _text(await _helper(server, "haic-pkg", "install", *packages, timeout=900))
+
+
+@write_tool(WRITE)
+async def auto_updates_set(server: str, enabled: bool, time: str = "04:30") -> str:
+    """Automatic security updates on/off (unattended-upgrades, installed if
+    missing): Debian security updates only, daily at time (HH:MM, server
+    time; package lists an hour before), Docker packages never (an upgrade
+    restarts all containers), no automatic reboot – haic-health reports
+    "reboot required". Upgraded services restart briefly; errors are mailed
+    to root and show in the daily summary."""
+    args = ["auto-updates", "on", time] if enabled else ["auto-updates", "off"]
+    return _text(await _helper(server, "haic-pkg", *args, timeout=900))
 
 
 @write_tool(WRITE)
