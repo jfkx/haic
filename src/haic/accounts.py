@@ -231,7 +231,9 @@ async def create(call: Call, topo: Topology, *, php: str = "8.4", database: str 
             # CAA: only Let's Encrypt may issue certificates for the domain
             await r.write(dns, "haic-dns", "record-add", d, "@", "CAA", "3600", "0", "issue", "letsencrypt.org")
             r.did("zone", f"zone {d}: NS {' '.join(topo.nameservers)}; @/www/* A {topo.ipv4}"
-                  + (f", AAAA {topo.ipv6}" if topo.ipv6 else "") + "; CAA letsencrypt.org")
+                  + (f", AAAA {topo.ipv6}" if topo.ipv6 else "") + "; CAA letsencrypt.org; DNSSEC signed – "
+                  + ("CZ.NIC adds the DS by itself (about a week)" if d.endswith(".cz")
+                     else "give the DS from dns_dnssec_status to the registrar"))
         else:
             r.add("zone", "skipped", f"zone {d} exists – records left as they are")
 

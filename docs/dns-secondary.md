@@ -63,3 +63,12 @@ catalog.
 - `dns_secondary_status` – every zone should be `ok`
 - then add the secondary's NS record to the zones (`dns_record_add @ NS ...`)
 - port 53 (TCP for transfers) must be open on the primary
+
+## DNSSEC
+
+Signed zones arrive at the secondary already signed, so it needs no keys and
+no extra configuration. It must answer over TCP as well as UDP: signed
+answers are larger, and CZ.NIC reads the CDNSKEY records of every name
+server over TCP before it adds the DS for a .cz domain. If the secondary
+falls behind, its CDNSKEY no longer matches the primary's, and the .cz
+acceptance period starts over.
