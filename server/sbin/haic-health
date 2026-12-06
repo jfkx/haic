@@ -16,6 +16,7 @@
 # Only what the server actually uses is checked (installed services,
 # existing certificates, sites, zones, databases).
 #
+# Off-site backup (haic-backup): last snapshot >36 h warn / >72 h crit.
 # DNSSEC: signatures <7 days warn / <3 days crit; a zone with a DS at the
 # parent that does not validate is crit.
 # Thresholds: disk >85 % warn / >95 % crit; available RAM <10 % warn;
@@ -261,6 +262,20 @@ if [ "$dbs" = 1 ]; then
     if active haic-db-backup.timer; then out ok timer:db-backup "nightly dump timer active"; else out warn timer:db-backup "nightly dump timer not active"; fi
 fi
 
+# ---------------------------------------------------------------- off-site backup
+if [ -s /etc/haic/backup.conf ] && systemctl is-enabled --quiet haic-backup.timer 2>/dev/null; then
+    bstate=/var/lib/haic/backup/state
+    last=$(sed -n 's/^last_success=//p' "$bstate" 2>/dev/null)
+    berr=$(sed -n 's/^last_error=//p' "$bstate" 2>/dev/null)
+    if [ -z "$last" ]; then
+        out warn backup "no successful backup yet${berr:+ – $berr}"
+    else
+        age=$(( ($(date +%s) - last) / 3600 ))
+        if [ "$age" -gt 72 ]; then lvl=crit; elif [ "$age" -gt 36 ]; then lvl=warn; else lvl=ok; fi
+        out "$lvl" backup "last snapshot $(sed -n 's/^last_snapshot=//p' "$bstate") ${age} h ago${berr:+ – last run: $berr}"
+    fi
+fi
+
 # ---------------------------------------------------------------- fail2ban
 if command -v fail2ban-client >/dev/null && active fail2ban; then
     jails=$(fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p')
@@ -406,6 +421,7 @@ summary_text() { # checks output on stdin; prints the report body
     group_line dnssec: "DNSSEC zones" "all ok (signed; secure where the parent has the DS)" <<<"$checks"
     group_line backup: "Database dumps" "all fresh" <<<"$checks"
 
+    awk -F'\t' '$2 == "backup" { printf "\nBackup: %s\n", $3 }' <<<"$checks"
     printf '\nSystem:\n'
     awk -F'\t' '$2 == "disk" || $2 == "memory" || $2 == "load" || $2 == "reboot" || $2 == "kernel" || $2 == "restart" || $2 == "auto-updates" { printf "• %s: %s\n", $2, $3 }' <<<"$checks"
     if [ "$test_mode" = 1 ]; then

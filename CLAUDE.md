@@ -152,7 +152,7 @@ server/allowed_signers      public key for verifying bundle signatures
 scripts/build-bundle.sh     builds the helper bundle (used by CI)
 scripts/bootstrap-*.sh      bootstrap of an existing server over SSH
 scripts/cloud-init.sh       user-data for bootstrapping a new server
-docs/                       operator guides (e.g. setting up a secondary DNS)
+docs/                       operator guides (secondary DNS, backup host, site nginx config)
 .github/workflows/          tests, image build, signing of the helper bundle
 tests/                      pytest
 .mcp.json                   MCP server registration for Claude Code

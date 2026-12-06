@@ -1,0 +1,242 @@
+#!/bin/bash
+# haic-backup – encrypted off-site backups with restic to a rest-server.
+#
+# Usage:
+#   haic-backup setup <https://backup-host[/prefix]> [<user>|-] [<HH:MM>]
+#   haic-backup run                         (timer; also by hand)
+#   haic-backup status
+#   haic-backup snapshots
+#   haic-backup restore <snapshot-id|latest> <path>
+#   haic-backup disable
+#
+# The server pushes to a rest-server in append-only mode: it can add
+# snapshots but never delete or change them, so a compromised server cannot
+# destroy older backups. Retention (forget/prune) runs on the backup host
+# itself (docs/backup-server.md).
+#
+# setup generates the rest-server password and the repository password on
+# this server; they are stored in /etc/haic/backup.conf (root, 0600) and never
+# printed. The admin copies them by hand: the rest-server password to the
+# backup host (create_user), the repository password to the backup host
+# (pruning) and to a password manager – without it the backups are lost.
+#
+# Backed up: site files (without tmp/), haic backups (database dumps,
+# archives, DNSSEC keys), haic state and the configuration it manages
+# (bind, certificates, nginx, PHP, SFTP keys, fail2ban, alerts). Not: the
+# MariaDB data directory (the nightly dumps are), packages.
+#
+# restore never writes in place: files go to /var/backups/haic/restore/<time>/.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-backup: $*" >&2; exit 2; }
+fail() { echo "haic-backup: $*" >&2; exit 1; }
+audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
+CONF=/etc/haic/backup.conf
+STATE_DIR=/var/lib/haic/backup
+CACHE_DIR=/var/cache/haic-restic
+RESTORE_DIR=/var/backups/haic/restore
+UNIT=/etc/systemd/system/haic-backup
+PATHS=(/srv/www /var/backups/haic /var/lib/haic /var/lib/bind/haic /etc/bind /etc/letsencrypt
+       /etc/nginx /etc/php /etc/ssh/haic-sftp-keys /etc/ssh/sshd_config.d /etc/fail2ban /etc/haic
+       /etc/postfix /etc/apt/apt.conf.d /etc/needrestart /etc/systemd/system /usr/local/lib/haic)
+EXCLUDES=('/srv/www/*/tmp' "$RESTORE_DIR" "$CONF")
+URL_RE='^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._-]+)*/?$'
+USER_RE='^[a-z0-9][a-z0-9_-]{0,31}$'
+TIME_RE='^([01][0-9]|2[0-3]):[0-5][0-9]$'
+SNAP_RE='^([0-9a-f]{8,64}|latest)$'
+
+# Test mode (non-root): HAIC_BACKUP_DRY_RUN=1 prints what would be done.
+dry_run=0
+if [ "$(id -u)" -ne 0 ] && [ "${HAIC_BACKUP_DRY_RUN:-}" = 1 ]; then
+    dry_run=1
+fi
+
+conf_get() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" || true; }
+
+require_conf() { [ -s "$CONF" ] || fail "backup not set up – run: haic-backup setup <url>"; }
+
+# restic with the credentials from the config in its environment only.
+restic_run() {
+    env RESTIC_REPOSITORY="$(conf_get RESTIC_REPOSITORY)" RESTIC_PASSWORD="$(conf_get RESTIC_PASSWORD)" \
+        RESTIC_REST_USERNAME="$(conf_get REST_USER)" RESTIC_REST_PASSWORD="$(conf_get REST_PASSWORD)" \
+        RESTIC_CACHE_DIR="$CACHE_DIR" restic "$@"
+}
+
+gen_secret() { head -c 48 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | head -c 40; }
+
+render_units() { # <HH:MM>
+    printf '%s\n' "# Managed by haic-backup." "[Unit]" "Description=haic: off-site backup (restic)" \
+        "After=network-online.target" "Wants=network-online.target" "" \
+        "[Service]" "Type=oneshot" "ExecStart=/usr/local/sbin/haic-backup run" "Nice=10" "IOSchedulingClass=idle"
+    echo "--- timer"
+    printf '%s\n' "# Managed by haic-backup." "[Unit]" "Description=haic: off-site backup" "" \
+        "[Timer]" "OnCalendar=*-*-* $1:00" "RandomizedDelaySec=5m" "Persistent=true" "" "[Install]" "WantedBy=timers.target"
+}
+
+backup_args() { # paths that exist + excludes
+    local p
+    for p in "${PATHS[@]}"; do
+        [ "$dry_run" = 1 ] || [ -e "$p" ] && printf '%s\n' "$p"
+    done
+    for p in "${EXCLUDES[@]}"; do
+        printf '%s\n' "--exclude=$p"
+    done
+}
+
+cmd_setup() {
+    [ $# -ge 1 ] && [ $# -le 3 ] || die "usage: haic-backup setup <https://backup-host[/prefix]> [<user>] [<HH:MM>]"
+    local base=${1%/} user=${2:-} time=${3:-03:45}
+    [[ $1 =~ $URL_RE ]] || die "invalid URL: $1 (https://host[:port][/prefix])"
+    if [ -z "$user" ] || [ "$user" = - ]; then user=$(hostname -s | tr 'A-Z' 'a-z'); fi
+    [[ $user =~ $USER_RE ]] || die "invalid user: $user"
+    [[ $time =~ $TIME_RE ]] || die "invalid time: $time (HH:MM)"
+    local repo="rest:$base/$user/haic"
+    if [ "$dry_run" = 1 ]; then
+        echo "repository=$repo"
+        render_units "$time"
+        echo "--- backup"
+        backup_args
+        return 0
+    fi
+    audit "haic-backup setup $base $user $time"
+    if ! command -v restic >/dev/null; then
+        apt-get update -q
+        apt-get install -y -q -o DPkg::Lock::Timeout=120 -- restic
+    fi
+    install -d -m 700 /etc/haic "$STATE_DIR" "$CACHE_DIR"
+    local rest_pw repo_pw tmp
+    rest_pw=$(conf_get REST_PASSWORD); [ -n "$rest_pw" ] || rest_pw=$(gen_secret)
+    repo_pw=$(conf_get RESTIC_PASSWORD); [ -n "$repo_pw" ] || repo_pw=$(gen_secret)
+    tmp=$(mktemp)
+    chmod 600 "$tmp"
+    printf '%s\n' "# Managed by haic-backup – secrets, never print or copy into notes." \
+        "RESTIC_REPOSITORY=$repo" "REST_USER=$user" "REST_PASSWORD=$rest_pw" "RESTIC_PASSWORD=$repo_pw" \
+        "SCHEDULE=$time" > "$tmp"
+    mv "$tmp" "$CONF"
+    render_units "$time" | sed '/^--- timer$/,$d' > "$UNIT.service"
+    render_units "$time" | sed '1,/^--- timer$/d' > "$UNIT.timer"
+    systemctl daemon-reload
+    systemctl enable --now haic-backup.timer >/dev/null 2>&1
+    echo "backup set up: repository $repo, daily at $time (haic-backup.timer)"
+    echo "credentials generated in $CONF (root only) – never shown here. On the backup host:"
+    echo "  1. create the rest-server user '$user' with REST_PASSWORD from $CONF"
+    echo "  2. keep RESTIC_PASSWORD from $CONF in a password manager and on the backup host (pruning)"
+    echo "then: haic-backup run (initializes the repository on the first run)"
+}
+
+state_set() { # <key> <value>
+    install -d -m 700 "$STATE_DIR"
+    local f="$STATE_DIR/state"
+    touch "$f"
+    sed -i "/^$1=/d" "$f"
+    printf '%s=%s\n' "$1" "$2" >> "$f"
+}
+
+cmd_run() {
+    [ $# -eq 0 ] || die "usage: haic-backup run"
+    [ "$dry_run" = 0 ] || die "run has no dry run"
+    require_conf
+    command -v restic >/dev/null || fail "restic not installed – run: haic-backup setup <url>"
+    install -d -m 755 /run/lock
+    exec 9>/run/lock/haic-backup.lock
+    flock -n 9 || fail "a backup is already running"
+    state_set last_attempt "$(date +%s)"
+    local out rc=0 args=()
+    mapfile -t args < <(backup_args)
+    # First run: create the repository (restic exit 10 = it does not exist).
+    out=$(restic_run cat config 2>&1 >/dev/null) || rc=$?
+    if [ "$rc" -eq 10 ]; then
+        restic_run init >/dev/null 2>&1 || { state_set last_error "repository init failed"; fail "repository init failed"; }
+        echo "repository initialized"
+    elif [ "$rc" -ne 0 ]; then
+        state_set last_error "repository not reachable: $(tail -n 1 <<<"$out" | cut -c1-200)"
+        fail "repository not reachable (restic exit $rc): $(tail -n 1 <<<"$out" | cut -c1-200)"
+    fi
+    rc=0
+    out=$(restic_run backup --one-file-system --tag haic --host "$(hostname -s)" --json "${args[@]}" 2>&1) || rc=$?
+    # 3 = snapshot created, but some files could not be read
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+        state_set last_error "restic exit $rc: $(grep -v '^{' <<<"$out" | tail -n 1 | cut -c1-200)"
+        fail "backup failed (restic exit $rc): $(grep -v '^{' <<<"$out" | tail -n 3)"
+    fi
+    local summary snap added files
+    summary=$(grep '"message_type":"summary"' <<<"$out" | tail -n 1)
+    snap=$(sed -n 's/.*"snapshot_id":"\([0-9a-f]*\)".*/\1/p' <<<"$summary")
+    added=$(sed -n 's/.*"data_added":\([0-9]*\).*/\1/p' <<<"$summary")
+    files=$(sed -n 's/.*"total_files_processed":\([0-9]*\).*/\1/p' <<<"$summary")
+    state_set last_success "$(date +%s)"
+    state_set last_snapshot "${snap:0:8}"
+    state_set last_added "${added:-0}"
+    state_set last_files "${files:-0}"
+    state_set last_error "$([ "$rc" = 3 ] && echo "some files could not be read" || true)"
+    logger -t haic-backup -- "snapshot ${snap:0:8}: $files files, $(numfmt --to=iec "${added:-0}") added" 2>/dev/null || true
+    echo "snapshot ${snap:0:8}: ${files:-?} files, $(numfmt --to=iec "${added:-0}") added$([ "$rc" = 3 ] && echo " (some files could not be read)" || true)"
+}
+
+cmd_status() {
+    [ $# -eq 0 ] || die "usage: haic-backup status"
+    if [ ! -s "$CONF" ]; then echo "configured=no"; return 0; fi
+    local f="$STATE_DIR/state" t
+    echo "configured=yes"
+    echo "repository=$(conf_get RESTIC_REPOSITORY)"
+    echo "user=$(conf_get REST_USER)"
+    echo "schedule=$(conf_get SCHEDULE) ($(systemctl is-enabled haic-backup.timer 2>/dev/null || echo disabled))"
+    for t in last_success last_attempt; do
+        local v
+        v=$(sed -n "s/^$t=//p" "$f" 2>/dev/null)
+        echo "$t=$([ -n "$v" ] && date -d "@$v" '+%Y-%m-%d %H:%M' || echo never)"
+    done
+    echo "last_snapshot=$(sed -n 's/^last_snapshot=//p' "$f" 2>/dev/null)"
+    echo "last_files=$(sed -n 's/^last_files=//p' "$f" 2>/dev/null)"
+    echo "last_added=$(numfmt --to=iec "$(sed -n 's/^last_added=//p' "$f" 2>/dev/null || echo 0)" 2>/dev/null || echo 0)"
+    echo "last_error=$(sed -n 's/^last_error=//p' "$f" 2>/dev/null)"
+}
+
+cmd_snapshots() {
+    [ $# -eq 0 ] || die "usage: haic-backup snapshots"
+    [ "$dry_run" = 0 ] || die "snapshots has no dry run"
+    require_conf
+    restic_run snapshots --compact --latest 30 2>&1 | tail -n 40
+}
+
+cmd_restore() {
+    [ $# -eq 2 ] || die "usage: haic-backup restore <snapshot-id|latest> <path>"
+    local snap=$1 path=$2 p ok=0
+    [[ $snap =~ $SNAP_RE ]] || die "invalid snapshot: $snap"
+    [[ $path == /* && $path != *..* && $path =~ ^[A-Za-z0-9._/@+-]+$ ]] || die "invalid path: $path"
+    for p in "${PATHS[@]}"; do
+        [[ $path == "$p" || $path == "$p"/* ]] && ok=1
+    done
+    [ "$ok" = 1 ] || die "path not in the backup: $path"
+    [ "$dry_run" = 0 ] || die "restore has no dry run"
+    require_conf
+    audit "haic-backup restore $snap $path"
+    local target
+    target="$RESTORE_DIR/$(date +%Y%m%d-%H%M%S)"
+    install -d -m 700 "$RESTORE_DIR" "$target"
+    restic_run restore "$snap" --target "$target" --include "$path" 2>&1 | tail -n 5
+    echo "restored to $target$path (not in place – copy what is needed)"
+}
+
+cmd_disable() {
+    [ $# -eq 0 ] || die "usage: haic-backup disable"
+    [ "$dry_run" = 0 ] || die "disable has no dry run"
+    audit "haic-backup disable"
+    systemctl disable --now haic-backup.timer >/dev/null 2>&1 || true
+    echo "backup timer disabled (configuration and credentials kept in $CONF)"
+}
+
+[ $# -ge 1 ] || die "usage: haic-backup setup|run|status|snapshots|restore|disable"
+action=$1
+shift
+case "$action" in
+    setup)     cmd_setup "$@" ;;
+    run)       cmd_run "$@" ;;
+    status)    cmd_status "$@" ;;
+    snapshots) cmd_snapshots "$@" ;;
+    restore)   cmd_restore "$@" ;;
+    disable)   cmd_disable "$@" ;;
+    *)         die "action not allowed: $action" ;;
+esac
