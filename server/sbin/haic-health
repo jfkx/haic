@@ -141,6 +141,24 @@ if grep -qs '^APT::Periodic::Unattended-Upgrade "1";' "$UU_CONF"; then
     fi
 fi
 
+# needrestart (list mode, installed by haic-pkg auto-updates): services that
+# still run replaced libraries (e.g. after an OpenSSL update) and a kernel
+# that is installed but not running. Containers and user sessions are not
+# counted.
+if command -v needrestart >/dev/null; then
+    nr=$(timeout 120 needrestart -b -r l 2>/dev/null || true)
+    svcs=$(sed -n 's/^NEEDRESTART-SVC: //p' <<<"$nr" | sed 's/\.service$//' | sort -u | tr '\n' ' ')
+    if [ -n "$svcs" ]; then
+        out warn restart "services using replaced libraries: ${svcs% }"
+    else
+        out ok restart "no service uses replaced libraries"
+    fi
+    ksta=$(sed -n 's/^NEEDRESTART-KSTA: //p' <<<"$nr")
+    if [ "$ksta" = 2 ] || [ "$ksta" = 3 ]; then
+        out warn kernel "running $(sed -n 's/^NEEDRESTART-KCUR: //p' <<<"$nr"), installed $(sed -n 's/^NEEDRESTART-KEXP: //p' <<<"$nr") – reboot to activate"
+    fi
+fi
+
 if [ -e /run/reboot-required ]; then
     out warn reboot "reboot required ($(tr '\n' ' ' < /run/reboot-required.pkgs 2>/dev/null | head -c 200))"
 else
@@ -389,7 +407,7 @@ summary_text() { # checks output on stdin; prints the report body
     group_line backup: "Database dumps" "all fresh" <<<"$checks"
 
     printf '\nSystem:\n'
-    awk -F'\t' '$2 == "disk" || $2 == "memory" || $2 == "load" || $2 == "reboot" || $2 == "auto-updates" { printf "• %s: %s\n", $2, $3 }' <<<"$checks"
+    awk -F'\t' '$2 == "disk" || $2 == "memory" || $2 == "load" || $2 == "reboot" || $2 == "kernel" || $2 == "restart" || $2 == "auto-updates" { printf "• %s: %s\n", $2, $3 }' <<<"$checks"
     if [ "$test_mode" = 1 ]; then
         [ -z "${HAIC_HEALTH_ACTIONS:-}" ] || format_actions < "$HAIC_HEALTH_ACTIONS"
         return 0

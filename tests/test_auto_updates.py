@@ -34,6 +34,12 @@ def test_timer_and_lists_an_hour_before():
     assert "OnCalendar=*-*-* 23:15:00" in lists
 
 
+def test_needrestart_only_lists():
+    out = dry("auto-updates", "on")
+    nr = out.split("### /etc/needrestart/conf.d/50-haic.conf", 1)[1].split("###", 1)[0]
+    assert "$nrconf{restart} = 'l';" in nr
+
+
 def test_off_disables_periodic_runs():
     out = dry("auto-updates", "off")
     assert 'APT::Periodic::Unattended-Upgrade "0";' in out
