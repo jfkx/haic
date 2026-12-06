@@ -25,7 +25,8 @@
 # (bind, certificates, nginx, PHP, SFTP keys, fail2ban, alerts). Not: the
 # MariaDB data directory (the nightly dumps are), packages.
 #
-# restore never writes in place: files go to /var/backups/haic/restore/<time>/.
+# restore never writes in place: files go to /var/backups/haic/restore/<time>/,
+# removed again after 7 days (systemd-tmpfiles).
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -38,6 +39,7 @@ STATE_DIR=/var/lib/haic/backup
 CACHE_DIR=/var/cache/haic-restic
 RESTORE_DIR=/var/backups/haic/restore
 UNIT=/etc/systemd/system/haic-backup
+TMPFILES=/etc/tmpfiles.d/haic-backup.conf
 PATHS=(/srv/www /var/backups/haic /var/lib/haic /var/lib/bind/haic /etc/bind /etc/letsencrypt
        /etc/nginx /etc/php /etc/ssh/haic-sftp-keys /etc/ssh/sshd_config.d /etc/fail2ban /etc/haic
        /etc/postfix /etc/apt/apt.conf.d /etc/needrestart /etc/systemd/system /usr/local/lib/haic)
@@ -134,10 +136,19 @@ state_set() { # <key> <value>
     printf '%s=%s\n' "$1" "$2" >> "$f"
 }
 
+# Restored files are a temporary copy: systemd-tmpfiles removes them after 7 days.
+ensure_tmpfiles() {
+    local line="d $RESTORE_DIR 0700 root root 7d"
+    if [ "$(cat "$TMPFILES" 2>/dev/null | grep -v '^#')" != "$line" ]; then
+        printf '%s\n' "# Managed by haic-backup: restored files are removed after 7 days." "$line" > "$TMPFILES"
+    fi
+}
+
 cmd_run() {
     [ $# -eq 0 ] || die "usage: haic-backup run"
     [ "$dry_run" = 0 ] || die "run has no dry run"
     require_conf
+    ensure_tmpfiles
     command -v restic >/dev/null || fail "restic not installed – run: haic-backup setup <url>"
     install -d -m 755 /run/lock
     exec 9>/run/lock/haic-backup.lock
@@ -215,9 +226,10 @@ cmd_restore() {
     audit "haic-backup restore $snap $path"
     local target
     target="$RESTORE_DIR/$(date +%Y%m%d-%H%M%S)"
+    ensure_tmpfiles
     install -d -m 700 "$RESTORE_DIR" "$target"
     restic_run restore "$snap" --target "$target" --include "$path" 2>&1 | tail -n 5
-    echo "restored to $target$path (not in place – copy what is needed)"
+    echo "restored to $target$path (not in place – copy what is needed; removed after 7 days)"
 }
 
 cmd_disable() {

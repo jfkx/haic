@@ -37,7 +37,7 @@ otherwise go unread in /var/mail/root.
 - `backup_run` (the first run creates the repository), `backup_status`,
   `backup_snapshots`.
 - `backup_restore <snapshot|latest> <path>` restores into
-  /var/backups/haic/restore/<time>/, never in place. Put data back with
+  /var/backups/haic/restore/<time>/, never in place (removed after 7 days). Put data back with
   the matching tool (a dump: copy it to /var/backups/haic/db, then
   `db_restore`) – ask first.
 - haic-health `backup`: warn after 36 h without a snapshot, crit after 72 h.
