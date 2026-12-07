@@ -28,8 +28,9 @@
 # Proxy sites forward a hostname to a local service (Grafana, rest-server,
 # log ingest …): upstream = 127.0.0.1:<port>, [::1]:<port> or a private
 # address (a container) with an optional path. --allow limits the clients
-# (CIDR, repeatable; none = everyone), --max-body the request size (0 =
-# unlimited, default 64 MB), --timeout the upstream read timeout (default
+# (CIDR, repeatable; none = everyone), --max-body the request size (default
+# 64 MB; 0 = unlimited – the body is streamed, not stored, but prefer a
+# limit: 256 for a rest-server), --timeout the upstream read timeout (default
 # 60 s). Requests are streamed (no buffering), WebSockets pass through,
 # security headers and logs as for sites.
 #

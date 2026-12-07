@@ -29,8 +29,9 @@ services:
 Put a reverse proxy in front with TLS (e.g. `https://backup.example.net/`
 → `http://127.0.0.1:8000`):
 - **Allowlist:** only the IP addresses of the haic servers.
-- **Uploads:** `client_max_body_size 0;` (restic uploads packs of up to
-  128 MiB) and `proxy_request_buffering off;`.
+- **Uploads:** `client_max_body_size 256m;` (restic uploads packs of at
+  most 128 MiB, 16 MiB by default; no need for unlimited) and
+  `proxy_request_buffering off;`. With haic's nginx: `proxy_set … max_body_mb=256`.
 - **Timeouts:** generous (`proxy_read_timeout 600s;`).
 
 ## 2. A user per haic server

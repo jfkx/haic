@@ -250,7 +250,9 @@ otherwise go unread in /var/mail/root.
 - `proxy_set <server> <hostname> <upstream>` puts a local service (Grafana,
   rest-server, log ingest …) behind haic's nginx: HTTPS with a certificate
   covering the hostname, optional client allowlist (`allow`, the server
-  itself is always allowed), `max_body_mb` (0 = unlimited, for backups),
+  itself is always allowed), `max_body_mb` (default 64; 256 for a
+  rest-server – restic packs are at most 128 MiB; 0 = unlimited only as a
+  deliberate exception),
   `timeout`. Requests are streamed, WebSockets pass through. The service
   must listen on 127.0.0.1/[::1] or a private address – never expose it
   directly. `proxy_list`, `proxy_delete`; health_check shows `proxy:<name>`
