@@ -314,3 +314,52 @@ def test_sftp_rejects(args):
     res = run("haic-web", *args)
     assert res.returncode == 2, (args, res.stdout, res.stderr)
     assert res.stderr
+
+
+# ---------------------------------------------------------------- proxy sites
+
+def test_proxy_https_allowlist():
+    out = ok("haic-web", "proxy-set", "Backup.Example.CZ", "127.0.0.1:8000", "--cert", "example.cz",
+             "--allow", "194.182.78.139", "--allow", "2001:DB8::/32", "--max-body", "0", "--timeout", "600")
+    assert out.count("server_name backup.example.cz;") == 2 and "return 301 https://" in out
+    https = out.split("listen 443", 1)[1]
+    assert "proxy_pass http://127.0.0.1:8000;" in https and "client_max_body_size 0;" in https
+    assert "proxy_read_timeout 600s;" in https and "proxy_request_buffering off;" in https
+    allows = [l.strip() for l in https.splitlines() if l.strip().startswith(("allow", "deny"))]
+    assert allows == ["allow 127.0.0.1;", "allow ::1;", "allow 194.182.78.139;", "allow 2001:db8::/32;", "deny all;"]
+    assert 'Strict-Transport-Security "max-age=15552000"' in https
+
+
+def test_proxy_http_open_defaults():
+    out = ok("haic-web", "proxy-set", "grafana.example.cz", "[::1]:3000/grafana/")
+    assert "listen 443" not in out and "deny all" not in out and "Strict-Transport" not in out
+    assert "proxy_pass http://[::1]:3000/grafana/;" in out and "client_max_body_size 64m;" in out
+    assert "proxy_set_header Upgrade $http_upgrade;" in out          # WebSockets (Grafana live)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("proxy-set", "backup.example.cz"),
+        ("proxy-set", "backup.example.cz", "8000"),
+        ("proxy-set", "backup.example.cz", "example.org:8000"),           # not local / private
+        ("proxy-set", "backup.example.cz", "8.8.8.8:53"),
+        ("proxy-set", "backup.example.cz", "127.0.0.1:99999"),
+        ("proxy-set", "backup.example.cz", "127.0.0.1:8000;"),
+        ("proxy-set", "backup.example.cz", "127.0.0.1:8000/a b"),
+        ("proxy-set", "backup.example.cz", "127.0.0.1:8000", "--allow", "999.1.1.1"),
+        ("proxy-set", "backup.example.cz", "127.0.0.1:8000", "--allow", "10.0.0.0/33"),
+        ("proxy-set", "backup.example.cz", "127.0.0.1:8000", "--allow", "any"),
+        ("proxy-set", "backup.example.cz", "127.0.0.1:8000", "--max-body", "-1"),
+        ("proxy-set", "backup.example.cz", "127.0.0.1:8000", "--timeout", "0"),
+        ("proxy-set", "backup.example.cz", "127.0.0.1:8000", "--cert", "../x"),
+        ("proxy-set", "backup.example.cz", "127.0.0.1:8000", "--root", "/"),
+        ("proxy-set", "../etc", "127.0.0.1:8000"),
+        ("proxy-list", "x"),
+        ("proxy-del",),
+        ("proxy-del", "a b"),
+    ],
+)
+def test_proxy_rejects(args):
+    res = run("haic-web", *args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)

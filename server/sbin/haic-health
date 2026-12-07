@@ -225,6 +225,23 @@ for f in /var/lib/haic/web/*.env; do
     fi
 done
 
+# ---------------------------------------------------------------- proxy sites
+for f in /var/lib/haic/web/proxy/*.env; do
+    [ -e "$f" ] || continue
+    name=$(basename "$f" .env)
+    if [ -n "$(sed -n 's/^cert=//p' "$f")" ]; then
+        code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$name:443:127.0.0.1" "https://$name/" || echo 000)
+    else
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$name:80:127.0.0.1" "http://$name/" || echo 000)
+    fi
+    # any answer of the service counts (401/404 included); 502-504 = the service behind it is down
+    if [[ $code =~ ^(000|502|503|504)$ ]]; then
+        out warn "proxy:$name" "HTTP $code – the service behind it ($(sed -n 's/^upstream=//p' "$f")) does not answer"
+    else
+        out ok "proxy:$name" "HTTP $code"
+    fi
+done
+
 # ---------------------------------------------------------------- DNS
 if [ -x /usr/local/sbin/haic-dns ] && [ -d /etc/bind/haic/zones.d ]; then
     if [ -s /etc/bind/haic/secondaries ]; then
@@ -417,6 +434,7 @@ summary_text() { # checks output on stdin; prints the report body
     echo
     group_line cert: Certificates "all valid, $nearest" <<<"$checks"
     group_line site: Sites "all ok" <<<"$checks"
+    group_line proxy: "Proxy sites" "all ok" <<<"$checks"
     group_line delegation: "DNS zones" "all delegated" <<<"$checks"
     group_line dnssec: "DNSSEC zones" "all ok (signed; secure where the parent has the DS)" <<<"$checks"
     group_line backup: "Database dumps" "all fresh" <<<"$checks"
