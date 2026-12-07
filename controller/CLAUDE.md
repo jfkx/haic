@@ -246,6 +246,16 @@ otherwise go unread in /var/mail/root.
 - `site_php_limits php_version=…` switches a site to another PHP version
   (or `none`) – it can break the application, ask first.
 
+### Proxy sites
+- `proxy_set <server> <hostname> <upstream>` puts a local service (Grafana,
+  rest-server, log ingest …) behind haic's nginx: HTTPS with a certificate
+  covering the hostname, optional client allowlist (`allow`, the server
+  itself is always allowed), `max_body_mb` (0 = unlimited, for backups),
+  `timeout`. Requests are streamed, WebSockets pass through. The service
+  must listen on 127.0.0.1/[::1] or a private address – never expose it
+  directly. `proxy_list`, `proxy_delete`; health_check shows `proxy:<name>`
+  (502–504 = the service behind it is down).
+
 ## Databases (role db, same server as the site)
 
 1. `db_setup` once: localhost only, no anonymous users / test database,

@@ -22,7 +22,7 @@ Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, auto_updates_set, firewall_*, dns_setup, dns_zone_add/delete,
 dns_zone_dnssec, dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
-site_add/tls/subdomains/delete/php_limits/purge,
+site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban, account_create/delete, alerts_set/remove/test/summary,
 backup_setup/run/restore/disable;
@@ -463,6 +463,45 @@ async def site_subdomains(server: str, site: str, enabled: bool) -> str:
     – absolute paths in the application may need fixing; ask first. A
     separate site <name>.<site> always wins over a folder."""
     return _text(await _helper(server, "haic-web", "site-subdomains", site, "on" if enabled else "off"))
+
+
+@write_tool(WRITE)
+async def proxy_set(
+    server: str,
+    hostname: str,
+    upstream: str,
+    cert: str | None = None,
+    allow: list[str] | None = None,
+    max_body_mb: int = 64,
+    timeout: int = 60,
+) -> str:
+    """Create or replace a proxy site: nginx forwards hostname to a local
+    service (Grafana, rest-server, log ingest …). upstream: 127.0.0.1:<port>,
+    [::1]:<port> or a private address (a container), optional path. cert:
+    certificate covering hostname (HTTPS with redirect), else HTTP only.
+    allow: client networks (CIDR); empty = everyone – the server itself is
+    always allowed. max_body_mb: request size, 0 = unlimited (backups).
+    timeout: upstream read timeout in seconds. Streams requests, passes
+    WebSockets, sends the security headers; checked with nginx -t."""
+    args = ["proxy-set", hostname, upstream]
+    if cert:
+        args += ["--cert", cert]
+    for a in allow or []:
+        args += ["--allow", a]
+    args += ["--max-body", str(max_body_mb), "--timeout", str(timeout)]
+    return _text(await _helper(server, "haic-web", *args))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def proxy_list(server: str) -> str:
+    """Proxy sites: hostname, upstream, certificate, allowed networks, limits."""
+    return _text(await _helper(server, "haic-web", "proxy-list"))
+
+
+@write_tool(DESTRUCTIVE)
+async def proxy_delete(server: str, hostname: str) -> str:
+    """Remove a proxy site (the service behind it is not touched)."""
+    return _text(await _helper(server, "haic-web", "proxy-del", hostname))
 
 
 @write_tool(WRITE)

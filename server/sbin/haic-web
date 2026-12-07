@@ -20,6 +20,18 @@
 #   haic-web sftp-key-add <site> <key-type> <base64> [<comment>]
 #   haic-web sftp-key-del <site> <SHA256:fingerprint>
 #   haic-web sftp-db-tunnel <site> on|off
+#   haic-web proxy-set <hostname> <upstream> [--cert <cert-name>] [--allow <cidr>]...
+#                      [--max-body <MB>] [--timeout <s>]
+#   haic-web proxy-list
+#   haic-web proxy-del <hostname>
+#
+# Proxy sites forward a hostname to a local service (Grafana, rest-server,
+# log ingest …): upstream = 127.0.0.1:<port>, [::1]:<port> or a private
+# address (a container) with an optional path. --allow limits the clients
+# (CIDR, repeatable; none = everyone), --max-body the request size (0 =
+# unlimited, default 64 MB), --timeout the upstream read timeout (default
+# 60 s). Requests are streamed (no buffering), WebSockets pass through,
+# security headers and logs as for sites.
 #
 # site: the primary domain (example.cz); aliases are further hostnames
 # (www.example.cz, *.example.cz). php-version: an installed PHP-FPM version
@@ -101,6 +113,10 @@ TUNNEL_GROUP=haic-dbtunnel
 SFTP_KEYS=/etc/ssh/haic-sftp-keys
 SSHD_DROPIN=/etc/ssh/sshd_config.d/haic-sftp.conf
 LOGROTATE_DIR=/etc/logrotate.d
+PROXY_DIR=/var/lib/haic/web/proxy
+UPSTREAM_RE='^(127\.0\.0\.1|\[::1\]|10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}):[0-9]{1,5}(/[A-Za-z0-9._~/-]*)?$'
+CIDR4_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$'
+CIDR6_RE='^[0-9a-f:]{2,39}(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$'
 NGINX_USER_CONF=/etc/nginx/haic-conf
 CONF_STATE=$STATE_DIR/conf
 SYNC_UNIT=/etc/systemd/system/haic-web-sync
@@ -898,7 +914,11 @@ EOF
             echo "warning: site $site could not be updated, previous configuration kept" >&2
         fi
     done
-    echo "nginx: haic defaults active (unknown hosts dropped), sites: $(find "$STATE_DIR" -name '*.env' | wc -l)"
+    for f in "$PROXY_DIR"/*.env; do
+        [ -e "$f" ] || continue
+        apply_proxy "$(basename "$f" .env)" || echo "warning: proxy $(basename "$f" .env) could not be updated" >&2
+    done
+    echo "nginx: haic defaults active (unknown hosts dropped), sites: $(find "$STATE_DIR" -maxdepth 1 -name '*.env' | wc -l), proxies: $(find "$PROXY_DIR" -maxdepth 1 -name '*.env' 2>/dev/null | wc -l)"
 }
 
 cmd_site_list() {
@@ -1055,6 +1075,9 @@ cmd_site_add() {
         done
     done
     [ "$subdomains" = off ] || check_no_wildcard_alias "$site"
+    for n in "${all_names[@]}"; do
+        [ ! -f "$PROXY_DIR/$n.env" ] || fail "$n is a proxy site (proxy-del first)"
+    done
     for n in "${all_names[@]}"; do
         if [ -f "$NGINX_USER_CONF/${n#*.}/${n%%.*}.conf" ]; then
             fail "$n has its own config in site ${n#*.} (web/${n%%.*}/conf/nginx.conf) – remove it first"
@@ -1344,6 +1367,176 @@ cmd_conf_check() {
     conf_validate
 }
 
+# ------------------------------------------------------------- proxy sites
+
+proxy_get() { sed -n "s/^$2=//p" "$PROXY_DIR/$1.env"; }
+
+render_proxy() { # <name> <upstream> <cert|-> <allow list> <max body MB> <timeout s>
+    local name=$1 upstream=$2 cert=$3 allow=$4 body=$5 timeout=$6 fmt="" a
+    if [ "$dry_run" = 1 ] || grep -qs '^log_format haic ' "$NGINX_GLOBAL"; then fmt=" haic"; fi
+    echo "# Managed by haic-web (proxy) – do not edit by hand."
+    if [ "$cert" != - ]; then
+        cat <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $name;
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name $name;
+    ssl_certificate $LE_LIVE/$cert/fullchain.pem;
+    ssl_certificate_key $LE_LIVE/$cert/privkey.pem;
+EOF
+    else
+        cat <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $name;
+EOF
+    fi
+    cat <<EOF
+
+    access_log /var/log/nginx/$name.access.log$fmt;
+    error_log /var/log/nginx/$name.error.log;
+    client_max_body_size $([ "$body" = 0 ] && echo 0 || echo "${body}m");
+
+EOF
+    render_headers "$cert" ""
+    if [ -n "$allow" ]; then
+        echo "    # the server itself (health check) and the allowed clients"
+        echo "    allow 127.0.0.1;"
+        echo "    allow ::1;"
+        for a in $allow; do echo "    allow $a;"; done
+        echo "    deny all;"
+        echo
+    fi
+    cat <<EOF
+    location / {
+        proxy_pass http://$upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$http_connection;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout ${timeout}s;
+        proxy_send_timeout ${timeout}s;
+    }
+}
+EOF
+}
+
+apply_proxy() { # <name> – render, check, reload; restore on failure
+    local name=$1 vhost="$NGINX_AVAILABLE/haic-proxy-$1.conf" link="$NGINX_ENABLED/haic-proxy-$1.conf" tmp old=""
+    tmp=$(mktemp)
+    render_proxy "$name" "$(proxy_get "$name" upstream)" "$(v=$(proxy_get "$name" cert); echo "${v:--}")" \
+        "$(proxy_get "$name" allow)" "$(proxy_get "$name" max_body)" "$(proxy_get "$name" timeout)" > "$tmp"
+    if [ -e "$vhost" ]; then old=$(mktemp); cp -p "$vhost" "$old"; backup_file "$vhost"; fi
+    install -o root -g root -m 644 "$tmp" "$vhost"
+    rm -f "$tmp"
+    ln -sfn "$vhost" "$link"
+    if ! nginx -t -q 2>/dev/null; then
+        nginx -t 2>&1 | tail -n 3 >&2 || true
+        if [ -n "$old" ]; then cp -p "$old" "$vhost"; else rm -f "$vhost" "$link"; fi
+        rm -f "$old"
+        return 1
+    fi
+    rm -f "$old"
+    systemctl reload nginx
+}
+
+valid_cidr() { # IPv4 (octets <= 255) or IPv6, optional /prefix
+    if [[ $1 =~ $CIDR4_RE ]]; then
+        local o
+        for o in $(cut -d/ -f1 <<<"$1" | tr . ' '); do [ "$((10#$o))" -le 255 ] || return 1; done
+        return 0
+    fi
+    [[ $1 == *:* && $(lower "$1") =~ $CIDR6_RE ]]
+}
+
+cmd_proxy_set() {
+    [ $# -ge 2 ] || die "usage: haic-web proxy-set <hostname> <upstream> [--cert <cert-name>] [--allow <cidr>]... [--max-body <MB>] [--timeout <s>]"
+    norm_site "$1"
+    local name=$REPLY upstream=$2 cert="" allow=() body=64 timeout=60
+    [[ $upstream =~ $UPSTREAM_RE ]] || die "invalid upstream: $upstream (127.0.0.1:<port>, [::1]:<port> or a private address)"
+    local port=${upstream##*:}; port=${port%%/*}
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "invalid port in upstream: $upstream"
+    shift 2
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --cert)     [ $# -ge 2 ] || die "--cert needs a value"; cert=$(lower "$2")
+                        valid_cert_name "$cert" || die "invalid certificate name: $2"; shift 2 ;;
+            --allow)    [ $# -ge 2 ] || die "--allow needs a value"
+                        valid_cidr "$2" || die "invalid network: $2"
+                        allow+=("$(lower "$2")"); shift 2 ;;
+            --max-body) [ $# -ge 2 ] || die "--max-body needs a value"
+                        [[ $2 =~ ^[0-9]{1,5}$ ]] || die "invalid --max-body: $2 (MB, 0 = unlimited)"; body=$2; shift 2 ;;
+            --timeout)  [ $# -ge 2 ] || die "--timeout needs a value"
+                        [[ $2 =~ ^[0-9]{1,4}$ ]] && [ "$2" -ge 1 ] || die "invalid --timeout: $2 (seconds)"; timeout=$2; shift 2 ;;
+            *) die "unknown option: $1" ;;
+        esac
+    done
+    [ ${#allow[@]} -le 50 ] || die "too many --allow networks (max 50)"
+    if [ "$dry_run" = 1 ]; then
+        render_proxy "$name" "$upstream" "${cert:--}" "${allow[*]}" "$body" "$timeout"
+        return 0
+    fi
+    require_tools
+    lock
+    [ -d "$STATE_DIR" ] || fail "web not set up yet – run: haic-web setup"
+    local owner
+    owner=$(name_owner "$name")
+    [ -z "$owner" ] || fail "$name is served by site $owner"
+    [ -z "$cert" ] || check_cert "$cert" "$name"
+    install -d -o root -g root -m 755 "$PROXY_DIR"
+    local f="$PROXY_DIR/$name.env" old=""
+    if [ -f "$f" ]; then old=$(mktemp); cp -p "$f" "$old"; fi
+    printf 'name=%s\nupstream=%s\ncert=%s\nallow=%s\nmax_body=%s\ntimeout=%s\n' \
+        "$name" "$upstream" "$cert" "${allow[*]}" "$body" "$timeout" > "$f"
+    if ! apply_proxy "$name"; then
+        if [ -n "$old" ]; then cp -p "$old" "$f"; else rm -f "$f"; fi
+        rm -f "$old"
+        fail "configuration check failed, proxy $name unchanged"
+    fi
+    rm -f "$old"
+    echo "proxy $name -> http://$upstream ($([ -n "$cert" ] && echo "HTTPS, certificate $cert" || echo "HTTP only"); clients: ${allow[*]:-everyone}; max body ${body} MB; timeout ${timeout} s)"
+}
+
+cmd_proxy_list() {
+    [ $# -eq 0 ] || die "usage: haic-web proxy-list"
+    local f n
+    for f in "$PROXY_DIR"/*.env; do
+        [ -e "$f" ] || continue
+        n=$(basename "$f" .env)
+        printf '%s upstream=%s cert=%s allow=%s max_body=%sM timeout=%ss\n' "$n" "$(proxy_get "$n" upstream)" \
+            "$(proxy_get "$n" cert)" "$(proxy_get "$n" allow | tr ' ' ',')" "$(proxy_get "$n" max_body)" "$(proxy_get "$n" timeout)"
+    done
+}
+
+cmd_proxy_del() {
+    [ $# -eq 1 ] || die "usage: haic-web proxy-del <hostname>"
+    norm_site "$1"
+    local name=$REPLY
+    [ "$dry_run" = 0 ] || die "proxy-del has no dry run"
+    require_tools
+    lock
+    [ -f "$PROXY_DIR/$name.env" ] || fail "no such proxy: $name"
+    backup_file "$NGINX_AVAILABLE/haic-proxy-$name.conf"
+    rm -f "$NGINX_ENABLED/haic-proxy-$name.conf" "$NGINX_AVAILABLE/haic-proxy-$name.conf" "$PROXY_DIR/$name.env"
+    nginx -t -q || fail "nginx configuration check failed after removing proxy $name"
+    systemctl reload nginx
+    echo "proxy $name removed"
+}
+
 # Directories in /srv/www without a haic-web site (left after site-del).
 cmd_site_leftovers() {
     [ $# -eq 0 ] || die "usage: haic-web site-leftovers"
@@ -1597,10 +1790,10 @@ cmd_sftp_db_tunnel() {
     fi
 }
 
-[ $# -ge 1 ] || die "usage: haic-web setup|conf-sync|conf-check|site-list|site-show|site-add|site-php|site-tls|site-subdomains|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
+[ $# -ge 1 ] || die "usage: haic-web setup|conf-sync|conf-check|proxy-set|proxy-list|proxy-del|site-list|site-show|site-add|site-php|site-tls|site-subdomains|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
 action=$1
 shift
-case "$action" in setup|site-add|site-php|site-tls|site-subdomains|site-del|site-purge|sftp-setup|sftp-key-add|sftp-key-del|sftp-db-tunnel) audit "haic-web $action $*" ;; esac
+case "$action" in setup|proxy-set|proxy-del|site-add|site-php|site-tls|site-subdomains|site-del|site-purge|sftp-setup|sftp-key-add|sftp-key-del|sftp-db-tunnel) audit "haic-web $action $*" ;; esac
 case "$action" in
     setup)     cmd_setup "$@" ;;
     site-list) cmd_site_list "$@" ;;
@@ -1610,6 +1803,9 @@ case "$action" in
     site-tls)  cmd_site_tls "$@" ;;
     site-subdomains) cmd_site_subdomains "$@" ;;
     conf-sync)  cmd_conf_sync "$@" ;;
+    proxy-set)  cmd_proxy_set "$@" ;;
+    proxy-list) cmd_proxy_list "$@" ;;
+    proxy-del)  cmd_proxy_del "$@" ;;
     conf-check) cmd_conf_check "$@" ;;
     site-del)  cmd_site_del "$@" ;;
     site-leftovers) cmd_site_leftovers "$@" ;;
