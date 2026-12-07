@@ -480,7 +480,9 @@ async def proxy_set(
     [::1]:<port> or a private address (a container), optional path. cert:
     certificate covering hostname (HTTPS with redirect), else HTTP only.
     allow: client networks (CIDR); empty = everyone – the server itself is
-    always allowed. max_body_mb: request size, 0 = unlimited (backups).
+    always allowed. max_body_mb: request size (default 64; 256 for a
+    rest-server – restic packs are at most 128 MiB; 0 = unlimited only as a
+    deliberate exception).
     timeout: upstream read timeout in seconds. Streams requests, passes
     WebSockets, sends the security headers; checked with nginx -t."""
     args = ["proxy-set", hostname, upstream]
