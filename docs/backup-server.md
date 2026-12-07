@@ -6,6 +6,31 @@ them, so a compromised server cannot destroy older backups. The backup host
 does the retention (forget/prune) itself. haic does not manage the backup
 host; this guide sets it up once.
 
+## With haic (role `backup`) – recommended
+
+If the backup host is a haic server, haic sets everything up. Everything is
+native: Debian's `restic-rest-server` with its hardened systemd unit, and
+haic's nginx in front.
+
+1. `backup_server_setup <host> /mnt/…/restic-backup` (optional `quota_gb`,
+   `keep` = `7/4/6`). This sets up rest-server with `--append-only
+   --private-repos` on `127.0.0.1:8000`.
+2. `proxy_set <host> backup.example.net 127.0.0.1:8000 cert=… allow=[<IPs of
+   the haic servers>] max_body_mb=256 timeout=600`.
+3. On each client: `backup_setup <client> https://backup.example.net/`, then
+   `backup_link <client> <host>`, then `backup_run <client>`.
+
+`backup_link` hands the client's credentials over **sealed** for the backup
+host's transport key (`haic-secret`), so nobody copies passwords by hand.
+The backup host prunes (daily 12:00) and checks (Sundays) every client
+itself, as the rest-server user. `backup_server_status` shows each client's
+size, last snapshot and last prune/check, and haic-health alerts on stale
+snapshots, a failed check or a full disk. Keep each client's
+`RESTIC_PASSWORD` in a password manager anyway, for disaster recovery.
+
+The rest of this guide covers a backup host that haic does not manage (e.g.
+a container).
+
 ## 1. rest-server
 
 Example with Docker. Pin a current version of the image.

@@ -8,6 +8,7 @@
 #   haic-backup snapshots
 #   haic-backup restore <snapshot-id|latest> <path>
 #   haic-backup disable
+#   haic-backup export <age-recipient>      sealed credentials for the backup host
 #
 # The server pushes to a rest-server in append-only mode: it can add
 # snapshots but never delete or change them, so a compromised server cannot
@@ -24,6 +25,10 @@
 # archives, DNSSEC keys), haic state and the configuration it manages
 # (bind, certificates, nginx, PHP, SFTP keys, fail2ban, alerts). Not: the
 # MariaDB data directory (the nightly dumps are), packages.
+#
+# export prints the rest-server user and both passwords encrypted for the
+# backup host's transport key (haic-secret pubkey there) – only that host
+# can read them (MCP backup_link does the whole hand-over).
 #
 # restore never writes in place: files go to /var/backups/haic/restore/<time>/,
 # removed again after 7 days (systemd-tmpfiles).
@@ -48,6 +53,7 @@ URL_RE='^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9.
 USER_RE='^[a-z0-9][a-z0-9_-]{0,31}$'
 TIME_RE='^([01][0-9]|2[0-3]):[0-5][0-9]$'
 SNAP_RE='^([0-9a-f]{8,64}|latest)$'
+AGE_RECIPIENT_RE='^age1[02-9ac-hj-np-z]{58}$'
 
 # Test mode (non-root): HAIC_BACKUP_DRY_RUN=1 prints what would be done.
 dry_run=0
@@ -232,6 +238,20 @@ cmd_restore() {
     echo "restored to $target$path (not in place – copy what is needed; removed after 7 days)"
 }
 
+cmd_export() {
+    [ $# -eq 1 ] || die "usage: haic-backup export <age-recipient>"
+    [[ $1 =~ $AGE_RECIPIENT_RE ]] || die "invalid age recipient"
+    [ "$dry_run" = 0 ] || die "export has no dry run"
+    require_conf
+    if ! command -v age >/dev/null; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o DPkg::Lock::Timeout=120 -- age >/dev/null \
+            || fail "cannot install age"
+    fi
+    audit "haic-backup export (sealed for $1)"
+    printf 'user=%s\nrest_password=%s\nrestic_password=%s\n' \
+        "$(conf_get REST_USER)" "$(conf_get REST_PASSWORD)" "$(conf_get RESTIC_PASSWORD)" | age -a -r "$1"
+}
+
 cmd_disable() {
     [ $# -eq 0 ] || die "usage: haic-backup disable"
     [ "$dry_run" = 0 ] || die "disable has no dry run"
@@ -240,7 +260,7 @@ cmd_disable() {
     echo "backup timer disabled (configuration and credentials kept in $CONF)"
 }
 
-[ $# -ge 1 ] || die "usage: haic-backup setup|run|status|snapshots|restore|disable"
+[ $# -ge 1 ] || die "usage: haic-backup setup|run|status|snapshots|restore|disable|export"
 action=$1
 shift
 case "$action" in
@@ -250,5 +270,6 @@ case "$action" in
     snapshots) cmd_snapshots "$@" ;;
     restore)   cmd_restore "$@" ;;
     disable)   cmd_disable "$@" ;;
+    export)    cmd_export "$@" ;;
     *)         die "action not allowed: $action" ;;
 esac

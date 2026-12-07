@@ -70,6 +70,7 @@ Roles (defined in the instance inventory; a server can have several):
 | `dns-primary` | bind9 primary (dynamic updates for ACME, replication source) |
 | `dns-secondary` | bind9 secondary – separate server, zones via AXFR/IXFR with TSIG |
 | `acme` | certbot (Let's Encrypt, DNS-01 via RFC2136) |
+| `backup` | restic rest-server (append-only) for the other servers' backups |
 
 Code must not assume that all services run on one machine – always work
 with roles from the inventory, never with a hard-coded hostname.
@@ -213,6 +214,12 @@ PR changing server/sbin → user merges into main
 - **All access to a server goes through the `haic-*` helpers.** The MCP
   server never runs arbitrary commands; a new capability = a new or
   extended helper.
+- Helper names must match `haic-[a-z]+` (no further hyphen): the
+  `haic-update` already installed on the servers verifies new bundles and
+  refuses other names.
+- Secrets a server needs from another travel sealed (`haic-secret pubkey`
+  on the receiver, the sending helper encrypts with `age`, the receiving
+  helper decrypts) – there is no action that prints plaintext.
 - Helpers are bash (`set -euo pipefail`, `LC_ALL=C`, fixed `PATH`) and
   validate **all** inputs against an allowlist before touching the system.
   Invalid input = exit 2, operational error = exit 1. Machine-readable

@@ -16,7 +16,8 @@
 # Only what the server actually uses is checked (installed services,
 # existing certificates, sites, zones, databases).
 #
-# Off-site backup (haic-backup): last snapshot >36 h warn / >72 h crit.
+# Off-site backup (haic-backup): last snapshot >36 h warn / >72 h crit; on a
+# backup host per client the same, a failed check is crit, disk >90/95 %.
 # DNSSEC: signatures <7 days warn / <3 days crit; a zone with a DS at the
 # parent that does not validate is crit.
 # Thresholds: disk >85 % warn / >95 % crit; available RAM <10 % warn;
@@ -167,7 +168,7 @@ else
 fi
 
 # ---------------------------------------------------------------- services
-for svc in nginx named mariadb fail2ban; do
+for svc in nginx named mariadb fail2ban restic-rest-server; do
     installed "$svc" || continue
     if active "$svc"; then out ok "service:$svc" active; else out crit "service:$svc" "$(systemctl is-active "$svc" 2>/dev/null || true)"; fi
 done
@@ -291,6 +292,33 @@ if [ -s /etc/haic/backup.conf ] && systemctl is-enabled --quiet haic-backup.time
         if [ "$age" -gt 72 ]; then lvl=crit; elif [ "$age" -gt 36 ]; then lvl=warn; else lvl=ok; fi
         out "$lvl" backup "last snapshot $(sed -n 's/^last_snapshot=//p' "$bstate") ${age} h ago${berr:+ – last run: $berr}"
     fi
+fi
+
+# ---------------------------------------------------------------- backup host (role backup)
+if [ -s /etc/haic/backup-server.conf ]; then
+    bdir=$(sed -n 's/^DATA_DIR=//p' /etc/haic/backup-server.conf)
+    pct=$(df --output=pcent "$bdir" 2>/dev/null | tail -n 1 | tr -dc '0-9')
+    if [ -n "$pct" ]; then
+        if [ "$pct" -gt 95 ]; then lvl=crit; elif [ "$pct" -gt 90 ]; then lvl=warn; else lvl=ok; fi
+        out "$lvl" backup-disk "$bdir ${pct}% used ($(df -h --output=avail "$bdir" | tail -n 1 | tr -d ' ') free)"
+    fi
+    for u in $(cut -d: -f1 /etc/restic-rest-server/users.htpasswd 2>/dev/null); do
+        newest=$(find "$bdir/$u/haic/snapshots" -type f -printf '%T@
+' 2>/dev/null | sort -n | tail -n 1)
+        if [ -z "$newest" ]; then
+            out warn "backup-client:$u" "no snapshot yet"
+            continue
+        fi
+        age=$(( ($(date +%s) - ${newest%.*}) / 3600 ))
+        if [ "$age" -gt 72 ]; then lvl=crit; elif [ "$age" -gt 36 ]; then lvl=warn; else lvl=ok; fi
+        detail="last snapshot ${age} h ago"
+        prune=$(sed -n 1p "/var/lib/haic/backup-server/$u.prune" 2>/dev/null)
+        check=$(sed -n 1p "/var/lib/haic/backup-server/$u.check" 2>/dev/null)
+        if [[ $check == failed* ]]; then lvl=crit; detail+=", CHECK FAILED ($check)"; fi
+        if [[ $prune == failed* ]] && [ "$lvl" = ok ]; then lvl=warn; fi
+        [[ $prune != failed* ]] || detail+=", prune failed ($prune)"
+        out "$lvl" "backup-client:$u" "$detail"
+    done
 fi
 
 # ---------------------------------------------------------------- fail2ban

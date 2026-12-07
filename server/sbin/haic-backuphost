@@ -1,0 +1,237 @@
+#!/bin/bash
+# haic-backuphost – backup host (role backup): restic rest-server in
+# append-only mode, users per haic server, retention and checks.
+#
+# Usage:
+#   haic-backuphost setup <data-dir> [--listen <addr:port>] [--quota <GB>] [--keep <daily/weekly/monthly>]
+#   haic-backuphost status
+#   haic-backuphost client-add            (sealed credentials on stdin, from haic-backup export)
+#   haic-backuphost client-list
+#   haic-backuphost client-del <user>
+#   haic-backuphost prune <user>          (timer, daily 12:00)
+#   haic-backuphost check <user>          (timer, Sundays 13:00)
+#
+# rest-server is Debian's restic-rest-server: it runs as its own user,
+# listens on 127.0.0.1:8000 by default (put a proxy site with TLS and an
+# allowlist in front: haic-web proxy-set) and is started with --append-only
+# --private-repos: a haic server can add snapshots to <data-dir>/<user>/
+# but never delete them. Retention (forget --prune) and checks run here, as
+# the rest-server user, with the client's repository password – which
+# arrives sealed for this server's transport key (haic-secret) and is kept
+# in /etc/haic/backup-server/clients/<user>.pass (root, 0600), never shown.
+# client-del removes the login and the timers; the data stays.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive
+
+die() { echo "haic-backuphost: $*" >&2; exit 2; }
+fail() { echo "haic-backuphost: $*" >&2; exit 1; }
+audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
+CONF=/etc/haic/backup-server.conf
+CLIENTS=/etc/haic/backup-server/clients
+STATE=/var/lib/haic/backup-server
+HTPASSWD=/etc/restic-rest-server/users.htpasswd
+IDENTITY=/etc/haic/transport/identity
+SVC=restic-rest-server
+RUSER=restic-rest-server
+DROPIN=/etc/systemd/system/$SVC.service.d/haic.conf
+UNITS=/etc/systemd/system
+USER_RE='^[a-z0-9][a-z0-9_-]{0,31}$'
+PW_RE='^[A-Za-z0-9]{20,64}$'
+DIR_RE='^/(srv|mnt|media|data|backup|var/backups)(/[A-Za-z0-9._-]+)+/?$'
+LISTEN_RE='^(127\.0\.0\.1|\[::1\]|10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}):[0-9]{1,5}$'
+KEEP_RE='^[0-9]{1,3}/[0-9]{1,3}/[0-9]{1,3}$'
+
+dry_run=0
+if [ "$(id -u)" -ne 0 ] && [ "${HAIC_BACKUPHOST_DRY_RUN:-}" = 1 ]; then
+    dry_run=1
+fi
+
+conf_get() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" || true; }
+require_setup() { [ -s "$CONF" ] || fail "backup host not set up – run: haic-backuphost setup <data-dir>"; }
+
+render_dropin() { # <dir> <listen> <quota GB|empty>
+    local q=""
+    [ -z "$3" ] || q=" --max-size $(( $3 * 1024 * 1024 * 1024 ))"
+    printf '%s\n' "# Managed by haic-backuphost." "[Service]" "ExecCondition=" "ExecStart=" \
+        "ExecStart=/usr/bin/restic-rest-server --path $1 --listen $2 --append-only --private-repos --htpasswd-file $HTPASSWD$q" \
+        "ReadWritePaths=$1"
+}
+
+render_units() { # prune / check templates
+    local what when
+    for what in prune check; do
+        when="*-*-* 12:00"; [ "$what" = prune ] || when="Sun *-*-* 13:00"
+        printf '%s\n' "# Managed by haic-backuphost." "[Unit]" "Description=haic: restic $what of backup client %i" "" \
+            "[Service]" "Type=oneshot" "ExecStart=/usr/local/sbin/haic-backuphost $what %i" "Nice=10" "IOSchedulingClass=idle" \
+            > "$UNITS/haic-backup-$what@.service"
+        printf '%s\n' "# Managed by haic-backuphost." "[Unit]" "Description=haic: restic $what of backup client %i" "" \
+            "[Timer]" "OnCalendar=$when" "RandomizedDelaySec=30m" "Persistent=true" "" "[Install]" "WantedBy=timers.target" \
+            > "$UNITS/haic-backup-$what@.timer"
+    done
+}
+
+cmd_setup() {
+    [ $# -ge 1 ] || die "usage: haic-backuphost setup <data-dir> [--listen <addr:port>] [--quota <GB>] [--keep <d/w/m>]"
+    local dir=${1%/} listen=127.0.0.1:8000 quota="" keep=7/4/6
+    [[ $1 =~ $DIR_RE && $1 != *..* ]] || die "invalid data directory: $1 (below /srv, /mnt, /media, /data, /backup or /var/backups)"
+    shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --listen) [ $# -ge 2 ] && [[ $2 =~ $LISTEN_RE ]] && [ "${2##*:}" -le 65535 ] \
+                          || die "invalid --listen (127.0.0.1:<port>, [::1]:<port> or a private address)"
+                      listen=$2; shift 2 ;;
+            --quota)  [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{1,6}$ ]] && [ "$2" -ge 1 ] || die "invalid --quota (GB)"
+                      quota=$2; shift 2 ;;
+            --keep)   [ $# -ge 2 ] && [[ $2 =~ $KEEP_RE ]] || die "invalid --keep (daily/weekly/monthly, e.g. 7/4/6)"
+                      keep=$2; shift 2 ;;
+            *) die "unknown option: $1" ;;
+        esac
+    done
+    if [ "$dry_run" = 1 ]; then
+        render_dropin "$dir" "$listen" "$quota"
+        echo "keep=$keep"
+        return 0
+    fi
+    audit "haic-backuphost setup $dir listen=$listen quota=${quota:-none} keep=$keep"
+    local p missing=()
+    for p in restic-rest-server restic apache2-utils age; do
+        dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^ii' || missing+=("$p")
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        apt-get update -q
+        apt-get install -y -q -o DPkg::Lock::Timeout=120 -- "${missing[@]}"
+    fi
+    /usr/local/sbin/haic-secret pubkey >/dev/null
+    install -d -m 750 -o "$RUSER" -g "$RUSER" "$dir"
+    chown -R "$RUSER:$RUSER" "$dir"
+    install -d -m 700 "$CLIENTS" "$STATE"
+    [ -f "$HTPASSWD" ] || install -m 640 -o root -g "$RUSER" /dev/null "$HTPASSWD"
+    printf '%s\n' "# Managed by haic-backuphost." "DATA_DIR=$dir" "LISTEN=$listen" "QUOTA_GB=$quota" "KEEP=$keep" > "$CONF"
+    install -d -m 755 "${DROPIN%/*}"
+    render_dropin "$dir" "$listen" "$quota" > "$DROPIN"
+    render_units
+    systemctl daemon-reload
+    systemctl enable "$SVC" >/dev/null 2>&1
+    systemctl restart "$SVC"
+    sleep 1
+    systemctl is-active --quiet "$SVC" \
+        || fail "rest-server did not start: $(journalctl -u "$SVC" -n 3 --no-pager -o cat | tr '\n' ' ')"
+    echo "backup host ready: rest-server on $listen (append-only, private repos${quota:+, quota $quota GB}), data in $dir, keep $keep"
+    echo "next: a proxy site with TLS and an allowlist (haic-web proxy-set <hostname> $listen --max-body 256 …), then link clients (backup_link)"
+}
+
+cmd_client_add() {
+    [ $# -eq 0 ] || die "usage: haic-backuphost client-add < sealed-credentials"
+    [ "$dry_run" = 0 ] || die "client-add has no dry run"
+    require_setup
+    [ -s "$IDENTITY" ] || fail "no transport key – run: haic-secret pubkey"
+    local plain user rest repo
+    plain=$(head -c 8192 | age -d -i "$IDENTITY" 2>/dev/null) || die "cannot decrypt (not sealed for this server's key)"
+    user=$(sed -n 's/^user=//p' <<<"$plain")
+    rest=$(sed -n 's/^rest_password=//p' <<<"$plain")
+    repo=$(sed -n 's/^restic_password=//p' <<<"$plain")
+    unset plain
+    [[ $user =~ $USER_RE ]] || die "invalid user in the sealed data"
+    [[ $rest =~ $PW_RE && $repo =~ $PW_RE ]] || die "invalid passwords in the sealed data"
+    audit "haic-backuphost client-add $user"
+    printf '%s\n' "$rest" | htpasswd -i -B "$HTPASSWD" "$user" >/dev/null 2>&1 || fail "htpasswd failed"
+    chown root:"$RUSER" "$HTPASSWD"
+    chmod 640 "$HTPASSWD"
+    install -m 600 /dev/null "$CLIENTS/$user.pass"
+    printf '%s\n' "$repo" > "$CLIENTS/$user.pass"
+    systemctl enable --now "haic-backup-prune@$user.timer" "haic-backup-check@$user.timer" >/dev/null 2>&1
+    systemctl try-restart "$SVC"
+    echo "client $user: login added, repository $(conf_get DATA_DIR)/$user/haic (created by the client's first backup), prune daily (keep $(conf_get KEEP)), check weekly"
+}
+
+newest_snapshot_age() { # <user> – hours since the newest snapshot, empty if none
+    local d f
+    d="$(conf_get DATA_DIR)/$1/haic/snapshots"
+    f=$(find "$d" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1)
+    [ -z "$f" ] || echo $(( ($(date +%s) - ${f%.*}) / 3600 ))
+}
+
+cmd_client_list() {
+    [ $# -eq 0 ] || die "usage: haic-backuphost client-list"
+    require_setup
+    local u a
+    for u in $(cut -d: -f1 "$HTPASSWD" 2>/dev/null); do
+        a=$(newest_snapshot_age "$u")
+        printf '%s size=%s last_snapshot=%s prune=%s check=%s\n' "$u" \
+            "$(du -sh "$(conf_get DATA_DIR)/$u" 2>/dev/null | cut -f1 || echo -)" \
+            "$([ -n "$a" ] && echo "${a}h ago" || echo none)" \
+            "$(sed -n 1p "$STATE/$u.prune" 2>/dev/null || echo never)" \
+            "$(sed -n 1p "$STATE/$u.check" 2>/dev/null || echo never)"
+    done
+}
+
+cmd_client_del() {
+    [ $# -eq 1 ] || die "usage: haic-backuphost client-del <user>"
+    [[ $1 =~ $USER_RE ]] || die "invalid user: $1"
+    [ "$dry_run" = 0 ] || die "client-del has no dry run"
+    require_setup
+    local user=$1
+    audit "haic-backuphost client-del $user"
+    htpasswd -D "$HTPASSWD" "$user" >/dev/null 2>&1 || true
+    systemctl disable --now "haic-backup-prune@$user.timer" "haic-backup-check@$user.timer" >/dev/null 2>&1 || true
+    rm -f "${CLIENTS:?}/${user:?}.pass"
+    systemctl try-restart "$SVC"
+    echo "client $user removed (login, timers, password); the data in $(conf_get DATA_DIR)/$user stays"
+}
+
+# prune / check as the rest-server user, so files keep their owner.
+run_restic() { # <prune|check> <user>
+    local what=$1 user=$2 pw out rc=0 d w m
+    [[ $user =~ $USER_RE ]] || die "invalid user: $user"
+    [ "$dry_run" = 0 ] || die "$what has no dry run"
+    require_setup
+    [ -s "$CLIENTS/$user.pass" ] || fail "no password for client $user"
+    pw=$(cat "$CLIENTS/$user.pass")
+    local args=(check --read-data-subset=5%)
+    if [ "$what" = prune ]; then
+        IFS=/ read -r d w m <<<"$(conf_get KEEP)"
+        args=(forget --keep-daily "$d" --keep-weekly "$w" --keep-monthly "$m" --prune)
+    fi
+    out=$(setpriv --reuid="$RUSER" --regid="$RUSER" --init-groups \
+        env -i PATH=/usr/bin:/bin HOME=/nonexistent RESTIC_PASSWORD="$pw" \
+        RESTIC_REPOSITORY="$(conf_get DATA_DIR)/$user/haic" restic --no-cache "${args[@]}" 2>&1) || rc=$?
+    unset pw
+    install -d -m 700 "$STATE"
+    if [ "$rc" = 0 ]; then
+        printf 'ok %s\n%s\n' "$(date '+%Y-%m-%d %H:%M')" "$(tail -n 2 <<<"$out")" > "$STATE/$user.$what"
+        echo "$what $user: ok"
+    else
+        printf 'failed %s (restic exit %s)\n%s\n' "$(date '+%Y-%m-%d %H:%M')" "$rc" "$(tail -n 3 <<<"$out")" > "$STATE/$user.$what"
+        logger -t haic -- "haic-backuphost $what $user failed (restic exit $rc)" 2>/dev/null || true
+        fail "$what $user failed (restic exit $rc): $(tail -n 3 <<<"$out")"
+    fi
+}
+
+cmd_status() {
+    [ $# -eq 0 ] || die "usage: haic-backuphost status"
+    if [ ! -s "$CONF" ]; then echo "configured=no"; return 0; fi
+    echo "configured=yes"
+    echo "data_dir=$(conf_get DATA_DIR)"
+    echo "listen=$(conf_get LISTEN)"
+    echo "quota_gb=$(conf_get QUOTA_GB)"
+    echo "keep=$(conf_get KEEP)"
+    echo "rest_server=$(systemctl is-active "$SVC" 2>/dev/null || true)"
+    echo "disk_free=$(df -h --output=avail,pcent "$(conf_get DATA_DIR)" 2>/dev/null | tail -n 1 | awk '{ print $1 " (" $2 " used)" }')"
+    echo "clients=$(cut -d: -f1 "$HTPASSWD" 2>/dev/null | tr '\n' ' ')"
+}
+
+[ $# -ge 1 ] || die "usage: haic-backuphost setup|status|client-add|client-list|client-del|prune|check"
+action=$1
+shift
+case "$action" in
+    setup)       cmd_setup "$@" ;;
+    status)      cmd_status "$@" ;;
+    client-add)  cmd_client_add "$@" ;;
+    client-list) cmd_client_list "$@" ;;
+    client-del)  cmd_client_del "$@" ;;
+    prune)       [ $# -eq 1 ] || die "usage: haic-backuphost prune <user>"; run_restic prune "$1" ;;
+    check)       [ $# -eq 1 ] || die "usage: haic-backuphost check <user>"; run_restic check "$1" ;;
+    *)           die "action not allowed: $action" ;;
+esac

@@ -25,6 +25,12 @@ otherwise go unread in /var/mail/root.
 
 ## Backups (off-site)
 
+- Backup host (role `backup`): `backup_server_setup <host> <data-dir>` –
+  native rest-server, append-only, retention and checks on the host itself;
+  then `proxy_set` for it (HTTPS, allowlist of the clients' IPs,
+  `max_body_mb=256`, `timeout=600`). Link a client with `backup_link <client>
+  <host>` – the credentials travel sealed, nobody copies passwords.
+  `backup_server_status` per client: size, last snapshot, prune/check.
 - `backup_setup <server> https://<backup-host>/`: encrypted restic backups,
   daily at 03:45 (after the 03:15 database dump), pushed to a rest-server in
   append-only mode. The server can add snapshots, never delete them;
