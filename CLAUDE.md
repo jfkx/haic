@@ -68,7 +68,7 @@ Roles (defined in the instance inventory; a server can have several):
 | `php` | PHP-FPM |
 | `db` | MariaDB |
 | `dns-primary` | bind9 primary (dynamic updates for ACME, replication source) |
-| `dns-secondary` | bind9 secondary – separate server, zones via AXFR/IXFR with TSIG |
+| `dns-secondary` | bind9 secondary – separate server, zones via AXFR/IXFR with TSIG; views: internal (resolver + internal zones) / external |
 | `acme` | certbot (Let's Encrypt, DNS-01 via RFC2136) |
 | `backup` | restic rest-server (append-only) for the other servers' backups |
 

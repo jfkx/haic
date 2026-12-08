@@ -221,3 +221,62 @@ def test_zone_add_glue_with_no_dnssec():
 def test_dnssec_rejects(args):
     res = run(*args)
     assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
+# ---------------------------------------------------------------- secondary with views
+
+def test_secondary_setup_views():
+    res = run("secondary-setup", "192.0.2.53", "--internal", "10.0.0.0/8", "--internal", "fd00::/8", "--port", "1053")
+    assert res.returncode == 0, res.stderr
+    opts, views = res.stdout.split("--- haic.conf\n", 1)
+    assert "listen-on port 53 { any; };" in opts and "listen-on port 1053 { any; };" in opts
+    assert "notify no;" in opts and "allow-new-zones yes;" in opts
+    acl = views.split("acl haic-internal {", 1)[1].split("};", 1)[0]
+    for n in ("127.0.0.0/8", "::1", "172.16.0.0/12", "10.0.0.0/8", "fd00::/8"):
+        assert n in acl
+    internal, external = views.split('view "external"', 1)
+    assert "recursion yes;" in internal and "dnssec-validation auto;" in internal
+    assert "allow-notify { 127.0.0.1; };" in internal
+    assert 'include "/etc/bind/haic/zones.conf";' in internal
+    assert "recursion no;" in external and "rate-limit" in external
+    assert "also-notify { 127.0.0.1; };" in external and "notify explicit;" in external
+    for v in (internal, external):
+        assert "default-primaries { 192.0.2.53 key haic-xfr; }" in v
+        assert 'zone "catalog.haic"' in v
+    assert "named.conf.default-zones" not in views              # gone in Debian 13
+
+
+def test_single_label_zone_only_on_a_secondary():
+    assert run("zone-add", "home", "cat.home", "h@example.net", "10.0.0.2").returncode == 2
+    env = {**os.environ, "HAIC_DNS_DRY_RUN": "1", "HAIC_DNS_TEST_SECONDARY": "1"}
+    res = subprocess.run([str(DNS), "zone-add", "home", "cat.home", "h@example.net", "10.0.0.2"],
+                         capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    conf = res.stdout.split("--- home.conf", 1)[1]
+    assert "allow-transfer { none; };" in conf and "haic-acme" not in conf and "dnssec" not in conf
+    assert "cat\tIN\tA\t10.0.0.2" in res.stdout
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("secondary-setup",),
+        ("secondary-setup", "primary.example.net"),
+        ("secondary-setup", "300.1.1.1"),
+        ("secondary-setup", "192.0.2.53", "--internal"),
+        ("secondary-setup", "192.0.2.53", "--internal", "10.0.0.0"),
+        ("secondary-setup", "192.0.2.53", "--internal", "10.0.0.0/33"),
+        ("secondary-setup", "192.0.2.53", "--internal", "999.0.0.0/8"),
+        ("secondary-setup", "192.0.2.53", "--internal", "any"),
+        ("secondary-setup", "192.0.2.53", "--port", "53"),
+        ("secondary-setup", "192.0.2.53", "--port", "80"),
+        ("secondary-setup", "192.0.2.53", "--port", "70000"),
+        ("secondary-setup", "192.0.2.53", "--recursion", "yes"),
+        ("xfr-key-export",),
+        ("xfr-key-export", "age1short"),
+        ("xfr-key-import", "x"),
+    ],
+)
+def test_secondary_rejects_input(args):
+    res = run(*args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)

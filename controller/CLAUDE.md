@@ -154,8 +154,13 @@ otherwise go unread in /var/mail/root.
   bind refuses the update.
 - `dns_zone_delete` takes a zone out of service (data is archived) – only
   after explicit confirmation.
-- Secondaries follow the catalog zone `catalog.haic` by themselves (one-time
-  setup on the secondary, `/opt/haic/docs/dns-secondary.md`).
+- Secondaries follow the catalog zone `catalog.haic` by themselves. A haic
+  secondary: `dns_secondary_setup <secondary> <primary> internal_networks=[…]
+  extra_port=…` – two views: internal (LAN, Docker, localhost: resolver +
+  the primary's zones + the secondary's own internal zones) and external
+  (authoritative only). Internal zones such as `home`: `dns_zone_add` /
+  `dns_record_add` on the secondary – never transferred, never public.
+  A secondary not managed by haic: `/opt/haic/docs/dns-secondary.md`.
   `dns_secondary_add` registers its address for NOTIFY,
   `dns_secondary_status` compares serials. Add the secondary's NS record to a
   zone only once it serves that zone (`ok` in the status).

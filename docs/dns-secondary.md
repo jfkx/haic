@@ -9,6 +9,32 @@ secondary – it only sends NOTIFY to it and compares serials.
 Works with BIND 9.18+ (tested with 9.20). Zones the secondary serves for other
 primaries (configured by hand or via `rndc addzone`) are not affected.
 
+
+## With haic (role `dns-secondary`) – recommended
+
+If the secondary is a haic server, one call sets it up:
+`dns_secondary_setup <secondary> <primary> internal_networks=[…] extra_port=…`.
+The primary's `haic-xfr` key travels sealed, and bind gets two views:
+
+- **internal**: loopback, Docker (`172.16.0.0/12`) and `internal_networks`.
+  Here bind is a DNSSEC-validating recursive resolver, serves the primary's
+  zones, and serves the server's **own internal zones** (`dns_zone_add` on
+  the secondary, e.g. `home`: never transferred, unsigned).
+- **external**: everyone else. Authoritative only, for the primary's zones
+  from the catalog, with rate limiting.
+
+NOTIFY from the primary reaches the external view, which passes it on to
+the internal view, so both update at once. `extra_port` adds a listening
+port, e.g. 1053 when a router forwards port 53 there. Then, on the primary:
+`dns_secondary_add <secondary's public address>`, and add the secondary's
+NS record to the zones once `dns_secondary_status` shows `ok`.
+
+With views, every zone must be in a view, so haic rewrites `named.conf` (a
+backup is kept). bind's built-in root hints serve the resolver, and
+`named.conf.local` is not included.
+
+The rest of this guide sets up a secondary that haic does not manage.
+
 ## 1. TSIG key
 
 Zone transfers are signed with the key `haic-xfr` generated on the primary

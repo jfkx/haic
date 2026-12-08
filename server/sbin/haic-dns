@@ -10,6 +10,11 @@
 #   haic-dns zone-dnssec-status <zone>
 #   haic-dns dnssec-sync                timer: tell bind whether the parent has the DS
 #   haic-dns acme-key-export <age-recipient>   the haic-acme key, sealed for a remote acme server
+#   haic-dns xfr-key-export <age-recipient>    the haic-xfr key, sealed for a secondary
+# On a secondary (role dns-secondary):
+#   haic-dns xfr-key-import                    (sealed haic-xfr key on stdin)
+#   haic-dns secondary-setup <primary-ip> [--internal <cidr>]... [--port <extra-port>]
+#   zone-* / record-* then manage the secondary's INTERNAL zones (e.g. home)
 #   haic-dns zone-del <zone>
 #   haic-dns record-add <zone> <name> <type> <ttl> <value>...
 #   haic-dns record-del <zone> <name> <type> [<value>...]
@@ -43,6 +48,19 @@
 # parent has removed the DS – otherwise the domain would fail validation.
 # Keys: /var/lib/bind/haic/keys, copied to /var/backups/haic/dns/keys.
 #
+# Secondary with views (secondary-setup): one bind, two views.
+#   internal – loopback, 172.16.0.0/12 (Docker) and the --internal networks:
+#              recursive resolver (DNSSEC-validating), the zones of the
+#              primary (catalog), and the secondary's own internal zones
+#              (zone-add here: primary on this server, never transferred,
+#              never in the catalog, unsigned).
+#   external – everyone else: authoritative only, the primary's zones from
+#              the catalog (TSIG haic-xfr), rate limiting.
+# With views every zone must be in a view, so named.conf is rewritten (backed
+# up) without Debian's global root-hints zone – bind's built-in root hints
+# serve the internal resolver; named.conf.local is not included. --port adds a
+# listening port (e.g. 1053 when a router forwards port 53 there).
+#
 # Secondaries follow the primary through the catalog zone catalog.haic
 # (RFC 9432): each secondary is configured once to transfer catalog.haic with
 # the haic-xfr key and then picks up added/removed zones by itself. haic only
@@ -64,6 +82,9 @@ BACKUPDIR=/var/backups/haic/dns
 CATALOG=catalog.haic
 KEYS=(haic-ddns haic-acme haic-xfr)
 SECONDARIES=$CONFDIR/secondaries
+SECONDARY_CONF=$CONFDIR/secondary.conf
+VIEWCACHE=/var/cache/bind/haic
+IDENTITY=/etc/haic/transport/identity
 DNSSEC_KEYS=$ZONEDIR/keys
 DNSSEC_UNIT=/etc/systemd/system/haic-dns-dnssec
 RESOLVERS=(1.1.1.1 8.8.8.8)
@@ -94,8 +115,12 @@ lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
 norm_zone() {
     local z
     z=$(lower "${1%.}")
-    [[ ${#z} -le 253 && $z =~ $ZONE_RE ]] || die "invalid zone: $1"
-    REPLY=$z
+    # a single label (internal zone such as "home") only on a secondary
+    if [[ ${#z} -le 253 && $z =~ $ZONE_RE ]] || { [[ $z =~ ^$LABEL$ ]] && is_secondary; }; then
+        REPLY=$z
+    else
+        die "invalid zone: $1"
+    fi
 }
 
 norm_host() {
@@ -191,8 +216,13 @@ require_tools() {
 
 require_setup() {
     [ -f "$CONFDIR/haic.conf" ] && [ -f "$KEYDIR/haic-ddns.key" ] \
-        || fail "DNS not set up yet – run: haic-dns setup"
+        || fail "DNS not set up yet – run: haic-dns setup (primary) or haic-dns secondary-setup (secondary)"
 }
+
+is_secondary() { [ -f "$SECONDARY_CONF" ] || { [ "$dry_run" = 1 ] && [ "${HAIC_DNS_TEST_SECONDARY:-}" = 1 ]; }; }
+primary_only() { ! is_secondary || fail "this is a secondary – $1 is for the dns-primary"; }
+# rndc arguments for a zone: on a secondary the internal zones live in a view
+zview() { if is_secondary; then echo "$1 IN internal"; else echo "$1"; fi; }
 
 lock() {
     install -d -m 755 /run/lock
@@ -223,8 +253,21 @@ regen_zones_conf() {
     install_file "$out" "$CONFDIR/zones.conf" root:bind 644
 }
 
-zone_stanza() { # <zone> [<dnssec policy: haic|insecure|none>]
+zone_stanza() { # <zone> [<dnssec policy: haic|insecure|none>] [internal]
     local policy=${2:-none}
+    if [ "${3:-}" = internal ]; then
+        cat <<EOF
+// Managed by haic-dns – internal zone of this secondary, do not edit by hand.
+zone "$1" {
+    type primary;
+    file "$ZONEDIR/$1.zone";
+    serial-update-method date;
+    update-policy { grant haic-ddns zonesub any; };
+    allow-transfer { none; };
+};
+EOF
+        return 0
+    fi
     cat <<EOF
 // Managed by haic-dns – do not edit by hand.
 zone "$1" {
@@ -436,6 +479,7 @@ apply_options() {
 cmd_setup() {
     [ $# -eq 0 ] || die "usage: haic-dns setup"
     [ "$dry_run" = 0 ] || die "setup has no dry run"
+    primary_only "setup"
     require_tools
     lock
 
@@ -592,7 +636,9 @@ cmd_zone_add() {
 
     local zdata stanza
     zdata=$(zone_file "$zone" "$ns" "$rname" "$glue" "$@")
-    stanza=$(zone_stanza "$zone" "$policy")
+    local internal=""
+    if is_secondary; then internal=internal; policy=none; fi
+    stanza=$(zone_stanza "$zone" "$policy" "$internal")
     if [ "$dry_run" = 1 ]; then
         printf '%s\n--- %s\n%s\n' "$zdata" "$zone.conf" "$stanza"
         return 0
@@ -628,9 +674,15 @@ cmd_zone_add() {
         fail "configuration check failed, zone removed again"
     fi
     rndc reconfig
-    if ! rndc zonestatus "$zone" >/dev/null 2>&1; then
+    # shellcheck disable=SC2046
+    if ! rndc zonestatus $(zview "$zone") >/dev/null 2>&1; then
         rollback
         fail "zone did not load, removed again"
+    fi
+    if is_secondary; then
+        echo "internal zone $zone added (served only to the internal view, never transferred)"
+        show_rrset "$zone." SOA
+        return 0
     fi
 
     nsupdate_run "server 127.0.0.1
@@ -653,12 +705,13 @@ cmd_zone_del() {
     lock
     [ -f "$CONFDIR/zones.d/$zone.conf" ] || fail "zone not managed by haic: $zone"
 
-    nsupdate_run "server 127.0.0.1
+    is_secondary || nsupdate_run "server 127.0.0.1
 zone $CATALOG.
 update delete $(catalog_label "$zone").zones.$CATALOG. PTR
 send
 "
-    rndc sync -clean "$zone" || true
+    # shellcheck disable=SC2046
+    rndc sync -clean $(zview "$zone") || true
     rm -f "$CONFDIR/zones.d/$zone.conf"
     regen_zones_conf
     named-checkconf -z >/dev/null || fail "configuration check failed after removing $zone"
@@ -680,6 +733,7 @@ send
         echo "DNSSEC keys archived in $BACKUPDIR/keys-$zone.$stamp.tar.gz"
     fi
     echo "zone $zone removed, data archived in $BACKUPDIR (*.$stamp)"
+    is_secondary && return 0
     local ds
     ds=$(parent_ds_tags "$zone")
     if [ -n "$ds" ] && [ "$ds" != "?" ]; then
@@ -689,6 +743,7 @@ send
 
 cmd_zone_dnssec() {
     [ $# -eq 2 ] || die "usage: haic-dns zone-dnssec <zone> on|off"
+    primary_only "DNSSEC"
     norm_zone "$1"
     local zone=$REPLY want=$2
     case "$want" in on|off) ;; *) die "expected on or off: $want" ;; esac
@@ -766,6 +821,7 @@ cmd_zone_dnssec_status() {
 # disappeared, so key states (and the way to "insecure") follow the parent.
 cmd_dnssec_sync() {
     [ $# -eq 0 ] || die "usage: haic-dns dnssec-sync"
+    primary_only "dnssec-sync"
     [ "$dry_run" = 0 ] || die "dnssec-sync has no dry run"
     require_tools
     require_setup
@@ -793,6 +849,191 @@ cmd_dnssec_sync() {
     done
 }
 
+# ---------------------------------------------------------------- secondary
+
+render_secondary_options() { # <extra port|empty>
+    cat <<EOF
+// Managed by haic-dns (secondary-setup) – manual changes will be overwritten.
+options {
+    directory "/var/cache/bind";
+    listen-on port 53 { any; };
+    listen-on-v6 port 53 { any; };
+EOF
+    if [ -n "$1" ]; then
+        printf '    listen-on port %s { any; };\n    listen-on-v6 port %s { any; };\n' "$1" "$1"
+    fi
+    cat <<'EOF'
+    allow-transfer { none; };
+    allow-update { none; };
+    allow-new-zones yes;      // catalog zones add their member zones
+    notify no;                // a secondary does not notify anybody
+    version none;
+    minimal-responses yes;
+};
+EOF
+}
+
+render_secondary_views() { # <primary ip> <internal cidrs (space separated)>
+    local primary=$1 nets=$2 n view
+    echo "// Managed by haic-dns (secondary-setup) – do not edit by hand."
+    echo "include \"$KEYDIR/haic-xfr.key\";"
+    echo "include \"$KEYDIR/haic-ddns.key\";"
+    echo
+    echo "acl haic-internal {"
+    echo "    127.0.0.0/8; ::1;            // this server"
+    echo "    172.16.0.0/12;               // Docker networks"
+    for n in $nets; do echo "    $n;"; done
+    echo "};"
+    for view in internal external; do
+        echo
+        if [ "$view" = internal ]; then
+            cat <<EOF
+// LAN, Docker, this server: resolver + the primary's zones + internal zones
+view "internal" {
+    match-clients { haic-internal; };
+    recursion yes;
+    allow-recursion { haic-internal; };
+    allow-query { haic-internal; };
+    allow-query-cache { haic-internal; };
+    dnssec-validation auto;
+    allow-notify { 127.0.0.1; };   // passed on by the external view
+EOF
+        else
+            cat <<EOF
+// everyone else: authoritative only
+view "external" {
+    match-clients { any; };
+    recursion no;
+    allow-query { any; };
+    dnssec-validation no;
+    // the primary notifies this view; pass it on to the internal view
+    notify explicit;
+    also-notify { 127.0.0.1; };
+    rate-limit {
+        responses-per-second 20;
+        window 5;
+    };
+EOF
+        fi
+        cat <<EOF
+    catalog-zones {
+        zone "$CATALOG"
+            default-primaries { $primary key haic-xfr; }
+            zone-directory "$VIEWCACHE/$view"
+            in-memory no;
+    };
+    zone "$CATALOG" {
+        type secondary;
+        file "$VIEWCACHE/$view/$CATALOG.db";
+        primaries { $primary key haic-xfr; };
+        allow-query { localhost; };
+    };
+EOF
+        if [ "$view" = internal ]; then
+            echo "    // root hints: built into bind (Debian's named.conf.root-hints is global, not usable with views)"
+            echo "    include \"$CONFDIR/zones.conf\";     // internal zones of this server (zone-add)"
+        fi
+        echo "};"
+    done
+}
+
+cmd_xfr_key_import() {
+    [ $# -eq 0 ] || die "usage: haic-dns xfr-key-import < sealed-key"
+    [ "$dry_run" = 0 ] || die "xfr-key-import has no dry run"
+    [ -s "$IDENTITY" ] || fail "no transport key – run: haic-secret pubkey"
+    local plain
+    plain=$(head -c 4096 | age -d -i "$IDENTITY" 2>/dev/null) || die "cannot decrypt (not sealed for this server's key)"
+    plain=$(tr -s ' \t\n' ' ' <<<"$plain" | sed 's/^ //; s/ $//')
+    [[ $plain =~ ^key\ \"haic-xfr\"\ \{\ ?algorithm\ hmac-sha256\;\ ?secret\ \"[A-Za-z0-9+/=]{40,100}\"\;\ ?\}\;$ ]] \
+        || die "the sealed data is not a haic-xfr TSIG key"
+    install -d -o root -g bind -m 750 "$KEYDIR"
+    install -o root -g bind -m 640 /dev/null "$KEYDIR/haic-xfr.key"
+    printf '%s\n' "$plain" > "$KEYDIR/haic-xfr.key"
+    unset plain
+    audit "haic-dns xfr-key-import"
+    echo "haic-xfr key of the primary stored – next: haic-dns secondary-setup <primary-ip> …"
+}
+
+cmd_secondary_setup() {
+    [ $# -ge 1 ] || die "usage: haic-dns secondary-setup <primary-ip> [--internal <cidr>]... [--port <extra-port>]"
+    local primary=$1 nets=() port="" n
+    [[ $primary =~ $IPV4_RE ]] || die "invalid primary address: $primary (IPv4)"
+    shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --internal) [ $# -ge 2 ] || die "--internal needs a network"
+                        n=$(lower "$2")
+                        if [[ $n =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]]; then
+                            [[ ${n%/*} =~ $IPV4_RE ]] || die "invalid network: $2"
+                        elif ! [[ $n =~ ^[0-9a-f:]{2,39}/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$ && $n == *:* ]]; then
+                            die "invalid network: $2 (CIDR)"
+                        fi
+                        nets+=("$n"); shift 2 ;;
+            --port)     [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{2,5}$ ]] && [ "$2" -ge 1024 ] && [ "$2" -le 65535 ] && [ "$2" != 53 ] \
+                            || die "invalid --port (1024..65535)"
+                        port=$2; shift 2 ;;
+            *) die "unknown option: $1" ;;
+        esac
+    done
+    [ ${#nets[@]} -le 20 ] || die "too many --internal networks (max 20)"
+    if [ "$dry_run" = 1 ]; then
+        render_secondary_options "$port"
+        echo "--- haic.conf"
+        render_secondary_views "$primary" "${nets[*]}"
+        return 0
+    fi
+    require_tools
+    [ -f "$SECONDARY_CONF" ] || [ ! -s "$CONFDIR/haic.conf" ] \
+        || fail "this server is set up as a dns-primary (haic-dns setup) – a server is either primary or secondary"
+    [ -f "$KEYDIR/haic-xfr.key" ] || fail "no haic-xfr key – import it first (haic-dns xfr-key-import; MCP dns_secondary_setup does it)"
+    lock
+    audit "haic-dns secondary-setup $primary internal=${nets[*]} port=${port:-none}"
+    install -d -o root -g bind -m 750 "$KEYDIR"
+    install -d -o root -g bind -m 755 "$CONFDIR" "$CONFDIR/zones.d"
+    install -d -o bind -g bind -m 775 "$ZONEDIR"
+    install -d -o bind -g bind -m 755 "$VIEWCACHE" "$VIEWCACHE/internal" "$VIEWCACHE/external"
+    install -d -m 700 "$BACKUPDIR"
+    if [ ! -f "$KEYDIR/haic-ddns.key" ]; then
+        local tmp
+        tmp=$(mktemp)
+        tsig-keygen -a hmac-sha256 haic-ddns > "$tmp"
+        install -o root -g bind -m 640 "$tmp" "$KEYDIR/haic-ddns.key"
+        rm -f "$tmp"
+    fi
+    [ -f "$CONFDIR/zones.conf" ] || regen_zones_conf
+
+    local conf=/etc/bind/named.conf opts=/etc/bind/named.conf.options f
+    for f in "$conf" "$opts" "$CONFDIR/haic.conf"; do
+        [ ! -f "$f" ] || cp -p "$f" "$f.haic-old"
+        backup "$f"
+    done
+    install_file "$(render_secondary_options "$port")"$'\n' "$opts" root:bind 644
+    install_file "$(render_secondary_views "$primary" "${nets[*]}")"$'\n' "$CONFDIR/haic.conf" root:bind 644
+    # with views every zone must be in a view: no global root-hints zone (built-in hints)
+    install_file "// Managed by haic-dns (secondary-setup): the zones are in the views of haic.conf.
+include \"/etc/bind/named.conf.options\";
+include \"$CONFDIR/haic.conf\";
+" "$conf" root:bind 644
+    if ! named-checkconf -z >/dev/null; then
+        named-checkconf -z || true
+        for f in "$conf" "$opts" "$CONFDIR/haic.conf"; do
+            if [ -f "$f.haic-old" ]; then mv "$f.haic-old" "$f"; else rm -f "$f"; fi
+        done
+        fail "configuration check failed, previous configuration restored"
+    fi
+    rm -f "$conf.haic-old" "$opts.haic-old" "$CONFDIR/haic.conf.haic-old"
+    printf '%s\n' "# Managed by haic-dns (secondary-setup)." "PRIMARY=$primary" "INTERNAL=${nets[*]}" "PORT=$port" > "$SECONDARY_CONF"
+    # a change between view and non-view configuration needs a restart
+    systemctl restart named
+    sleep 2
+    echo "secondary set up: primary $primary, internal view for ${nets[*]:-(loopback and Docker only)}, ports 53${port:+ and $port}"
+    local v
+    for v in internal external; do
+        echo "catalog in view $v: $(rndc zonestatus "$CATALOG" IN "$v" 2>/dev/null | sed -n 's/^serial: /serial /p' || echo 'not loaded yet')"
+    done
+    echo "next: on the primary, dns_secondary_add <this server's public address>"
+}
+
 # The haic-acme key (it may only write TXT _acme-challenge.<zone>), sealed
 # for the transport key of a remote acme server (haic-cert key-import there).
 cmd_acme_key_export() {
@@ -804,6 +1045,18 @@ cmd_acme_key_export() {
     command -v age >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o DPkg::Lock::Timeout=120 -- age >/dev/null \
         || fail "cannot install age"
     age -a -r "$1" < "$KEYDIR/haic-acme.key"
+}
+
+cmd_xfr_key_export() {
+    [ $# -eq 1 ] || die "usage: haic-dns xfr-key-export <age-recipient>"
+    [[ $1 =~ ^age1[02-9ac-hj-np-z]{58}$ ]] || die "invalid age recipient"
+    [ "$dry_run" = 0 ] || die "xfr-key-export has no dry run"
+    require_setup
+    primary_only "xfr-key-export"
+    [ -f "$KEYDIR/haic-xfr.key" ] || fail "no haic-xfr key – run: haic-dns setup"
+    command -v age >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o DPkg::Lock::Timeout=120 -- age >/dev/null \
+        || fail "cannot install age"
+    age -a -r "$1" < "$KEYDIR/haic-xfr.key"
 }
 
 cmd_record() { # add|del <zone> <name> <type> ...
@@ -868,6 +1121,7 @@ cmd_secondary_list() {
 }
 
 cmd_secondary_change() { # add|del <address>
+    primary_only "secondary-add/del"
     local op=$1
     shift
     [ $# -eq 1 ] || die "usage: haic-dns secondary-$op <address>"
@@ -906,6 +1160,7 @@ cmd_secondary_change() { # add|del <address>
 
 cmd_secondary_status() {
     [ $# -eq 0 ] || die "usage: haic-dns secondary-status"
+    primary_only "secondary-status"
     [ "$dry_run" = 0 ] || die "secondary-status has no dry run"
     require_tools
     require_setup
@@ -938,6 +1193,7 @@ cmd_secondary_status() {
 # delegation in the parent zone). key=value output.
 cmd_zone_delegation() {
     [ $# -eq 1 ] || die "usage: haic-dns zone-delegation <zone>"
+    primary_only "zone-delegation"
     norm_zone "$1"
     local zone=$REPLY
     [ "$dry_run" = 0 ] || die "zone-delegation has no dry run"
@@ -962,7 +1218,7 @@ cmd_zone_delegation() {
 [ $# -ge 1 ] || die "usage: haic-dns setup|zone-list|zone-show|zone-add|zone-del|zone-dnssec|zone-dnssec-status|dnssec-sync|record-add|record-del|secondary-list|secondary-add|secondary-del|secondary-status|zone-delegation ..."
 action=$1
 shift
-case "$action" in setup|zone-add|zone-del|zone-dnssec|acme-key-export|record-add|record-del|secondary-add|secondary-del) audit "haic-dns $action $*" ;; esac
+case "$action" in setup|zone-add|zone-del|zone-dnssec|acme-key-export|xfr-key-export|secondary-setup|record-add|record-del|secondary-add|secondary-del) audit "haic-dns $action $*" ;; esac
 case "$action" in
     setup)      cmd_setup "$@" ;;
     zone-list)  cmd_zone_list "$@" ;;
@@ -973,6 +1229,9 @@ case "$action" in
     zone-dnssec-status) cmd_zone_dnssec_status "$@" ;;
     dnssec-sync)        cmd_dnssec_sync "$@" ;;
     acme-key-export)    cmd_acme_key_export "$@" ;;
+    xfr-key-export)     cmd_xfr_key_export "$@" ;;
+    xfr-key-import)     cmd_xfr_key_import "$@" ;;
+    secondary-setup)    cmd_secondary_setup "$@" ;;
     record-add) cmd_record add "$@" ;;
     record-del) cmd_record del "$@" ;;
     secondary-list)   cmd_secondary_list "$@" ;;
