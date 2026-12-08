@@ -22,7 +22,7 @@ Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on De
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, auto_updates_set, firewall_*, dns_setup, dns_zone_add/delete,
-dns_zone_dnssec, dns_record_add/delete, dns_secondary_add/delete, cert_setup/link/issue/delete, web_setup,
+dns_zone_dnssec, dns_record_add/delete, dns_secondary_setup/add/delete, cert_setup/link/issue/delete, web_setup,
 site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban, account_create/delete, alerts_set/remove/test/summary,
@@ -289,7 +289,11 @@ async def dns_zone_add(
     SOA e-mail. ns_addresses: IPv4/IPv6 of the primary NS, only if it lies
     inside the new zone (glue). Add further records with dns_record_add.
     dnssec (default on): the zone is signed automatically; the DS reaches
-    the parent via CDNSKEY (.cz) or the registrar – see dns_dnssec_status."""
+    the parent via CDNSKEY (.cz) or the registrar – see dns_dnssec_status.
+    On a dns-secondary (dns_secondary_setup) this creates an INTERNAL zone
+    instead (e.g. "home" – a single label is allowed there): served only to
+    the internal view, never transferred, unsigned; records as usual with
+    dns_record_add on that server."""
     args = ["zone-add", zone, primary_ns, contact, *(ns_addresses or [])]
     if not dnssec:
         args.append("--no-dnssec")
@@ -589,6 +593,43 @@ async def sftp_key_delete(server: str, site: str, fingerprint: str) -> str:
     """Remove an SFTP key of a site by its fingerprint (SHA256:..., see
     sftp_key_list). Removing the last key disables SFTP for the site."""
     return _text(await _helper(server, "haic-web", "sftp-key-del", site, fingerprint))
+
+
+@write_tool(WRITE)
+async def dns_secondary_setup(
+    server: str, primary: str, internal_networks: list[str] | None = None, extra_port: int | None = None
+) -> str:
+    """Make a server a dns-secondary of the haic primary (inventory name),
+    with two views: internal (loopback, Docker 172.16.0.0/12 and
+    internal_networks, e.g. ["10.0.0.0/8"]) = validating recursive resolver
+    + the primary's zones + this server's own internal zones; external
+    (everyone else) = authoritative only for the primary's zones (catalog,
+    rate limiting). The primary's haic-xfr key travels sealed. extra_port:
+    an additional listening port (e.g. 1053 when a router forwards 53
+    there). Afterwards on the primary: dns_secondary_add <this server's
+    public address>. Internal zones (e.g. "home"): dns_zone_add on this
+    server."""
+    prim = _server(primary)
+    if not prim.has_role("dns-primary"):
+        raise ToolError(f"{primary} has no dns-primary role")
+    addr = prim.address or prim.host
+    if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", addr):
+        raise ToolError(f"set 'address' (IPv4) for {primary} in the inventory")
+    pub = await _helper(server, "haic-secret", "pubkey")
+    if not pub.ok:
+        raise _error(pub)
+    sealed = await _helper(primary, "haic-dns", "xfr-key-export", pub.stdout.strip())
+    if not sealed.ok:
+        raise _error(sealed)
+    imported = await _helper(server, "haic-dns", "xfr-key-import", input=sealed.stdout.encode())
+    if not imported.ok:
+        raise _error(imported)
+    args = ["secondary-setup", addr]
+    for n in internal_networks or []:
+        args += ["--internal", n]
+    if extra_port:
+        args += ["--port", str(extra_port)]
+    return _text(await _helper(server, "haic-dns", *args, timeout=180))
 
 
 @mcp.tool(annotations=READ_ONLY)

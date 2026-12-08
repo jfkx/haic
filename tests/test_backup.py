@@ -180,3 +180,36 @@ def test_cert_link_hands_over_only_ciphertext(monkeypatch, tmp_path):
     assert calls[2][:3] == ("cat", "haic-cert", ("key-import",)) and calls[2][3] == sealed.encode()
     assert "ACMEKEY" not in (tmp_path / "audit.jsonl").read_text()
     audit._logger = None
+
+
+def test_dns_secondary_setup_hands_over_only_ciphertext(monkeypatch, tmp_path):
+    import asyncio
+    from haic import audit, remote, server
+
+    monkeypatch.setenv("HAIC_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    audit._logger = None
+    inv = tmp_path / "inventory.yaml"
+    inv.write_text("servers:\n  wolf: {host: wolf.example.net, address: 192.0.2.53, roles: [dns-primary]}\n"
+                   "  cat: {host: cat.example.net, roles: [dns-secondary]}\n")
+    monkeypatch.setenv("HAIC_CONFIG", str(tmp_path))
+    monkeypatch.setenv("HAIC_ENV_FILE", "/dev/null")
+    calls = []
+    sealed = "-----BEGIN AGE ENCRYPTED FILE-----\nXFRKEY\n-----END AGE ENCRYPTED FILE-----\n"
+
+    async def fake(srv, helper, *args, timeout=60, input=None):
+        calls.append((srv, helper, args, input))
+        if helper == "haic-secret":
+            return remote.Result(0, "age1" + "q" * 58 + "\n", "")
+        if args[:1] == ("xfr-key-export",):
+            return remote.Result(0, sealed, "")
+        return remote.Result(0, "ok", "")
+
+    monkeypatch.setattr(server, "_helper", fake)
+    out = asyncio.run(server.dns_secondary_setup(server="cat", primary="wolf",
+                                                 internal_networks=["10.0.0.0/8"], extra_port=1053))
+    assert out == "ok"
+    assert calls[1][:3] == ("wolf", "haic-dns", ("xfr-key-export", "age1" + "q" * 58))
+    assert calls[2][:3] == ("cat", "haic-dns", ("xfr-key-import",)) and calls[2][3] == sealed.encode()
+    assert calls[3][2] == ("secondary-setup", "192.0.2.53", "--internal", "10.0.0.0/8", "--port", "1053")
+    assert "XFRKEY" not in (tmp_path / "audit.jsonl").read_text()
+    audit._logger = None
