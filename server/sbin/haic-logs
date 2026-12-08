@@ -3,7 +3,9 @@
 #
 # Usage: haic-logs <source> [lines]   (default 100, max 2000)
 # Sources:
-#   journal:<service>  service journal (nginx, named, mariadb, phpX.Y-fpm, certbot)
+#   journal:<service>  service journal (nginx, named, mariadb, phpX.Y-fpm, certbot,
+#                      grafana-server, victoria-metrics, prometheus-node-exporter,
+#                      restic-rest-server)
 #   nginx:<file.log>   file in /var/log/nginx (e.g. nginx:error.log)
 #   php-fpm:<X.Y>      /var/log/phpX.Y-fpm.log
 #   letsencrypt        /var/log/letsencrypt/letsencrypt.log
@@ -33,6 +35,7 @@ case "$src" in
         unit=${src#journal:}
         case "$unit" in
             nginx|named|mariadb|certbot|php[0-9].[0-9]-fpm) ;;
+            grafana-server|victoria-metrics|prometheus-node-exporter|restic-rest-server) ;;
             *) die "unit not allowed: $unit" ;;
         esac
         journalctl -u "$unit.service" -n "$n" --no-pager -o short-iso

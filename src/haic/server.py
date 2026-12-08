@@ -28,7 +28,7 @@ sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_ro
 guard_setup/unban, account_create/delete, alerts_set/remove/test/summary,
 backup_setup/run/restore/disable, backup_server_setup, backup_link,
 backup_server_client_delete, backup_server_remove,
-monitoring_setup/link/unlink/remove;
+monitoring_setup/link/unlink/admin_reset/remove;
 all others are read-only.
 """
 
@@ -1054,6 +1054,16 @@ async def monitoring_unlink(agent: str, collector: str, collector_ip: str | None
         source = collector_ip or _ipv4(coll_srv, "the agent's firewall rule")
         out.append(_text(await _helper(agent, "haic-firewall", "remove", "metrics", "from", source)))
     return "\n".join(o.strip() for o in out if o.strip())
+
+
+@write_tool(WRITE)
+async def monitoring_admin_reset(server: str, new_password: bool = False) -> str:
+    """Grafana admin login does not work: set the admin password in Grafana's
+    database from /etc/grafana/haic-admin-password (root only) and verify
+    the login – the password is never shown; the user reads it in that file.
+    new_password=True generates a new one first."""
+    args = ["admin-reset"] + (["--new"] if new_password else [])
+    return _text(await _helper(server, "haic-monitor", *args, timeout=120))
 
 
 @write_tool(DESTRUCTIVE)

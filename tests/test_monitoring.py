@@ -51,6 +51,8 @@ def test_collector_setup_dry_run():
     ("target-list", "x"),
     ("status", "x"),
     ("remove", "x"),
+    ("admin-reset", "x"),
+    ("admin-reset", "--new", "x"),
     ("exec", "id"),
     (),
 ])
@@ -136,3 +138,13 @@ def test_monitoring_link_collector_ip_override(fake):
     server, calls, _, _ = fake
     asyncio.run(server.monitoring_link(agent="owl", collector="cat", collector_ip="203.0.113.5"))
     assert calls[1][2] == ("allow", "metrics", "from", "203.0.113.5")
+
+
+def test_generated_password_has_no_ambiguous_characters():
+    import re
+    script = (SBIN / "haic-monitor").read_text()
+    fn = script[script.index("gen_password() {"):]
+    fn = fn[:fn.index("\n}\n") + 3]
+    for _ in range(20):
+        pw = subprocess.run(["bash", "-c", fn + "gen_password"], capture_output=True, text=True).stdout
+        assert len(pw) == 32 and not re.search(r"[lI10Oo]", pw) and re.fullmatch(r"[A-Za-z0-9]+", pw)
