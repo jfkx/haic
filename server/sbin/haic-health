@@ -170,6 +170,9 @@ fi
 # ---------------------------------------------------------------- services
 for svc in nginx named mariadb fail2ban restic-rest-server; do
     installed "$svc" || continue
+    # rest-server only where this is a backup host (the package stays after
+    # haic-backuphost remove)
+    [ "$svc" != restic-rest-server ] || [ -s /etc/haic/backup-server.conf ] || continue
     if active "$svc"; then out ok "service:$svc" active; else out crit "service:$svc" "$(systemctl is-active "$svc" 2>/dev/null || true)"; fi
 done
 for unit in /lib/systemd/system/php*-fpm.service; do
