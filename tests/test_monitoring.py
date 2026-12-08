@@ -148,3 +148,53 @@ def test_generated_password_has_no_ambiguous_characters():
     for _ in range(20):
         pw = subprocess.run(["bash", "-c", fn + "gen_password"], capture_output=True, text=True).stdout
         assert len(pw) == 32 and not re.search(r"[lI10Oo]", pw) and re.fullmatch(r"[A-Za-z0-9]+", pw)
+
+
+def test_logs_setup_dry_run():
+    res = run("haic-monitor", "logs-setup", "--url", "https://logs.example.net", "--retention", "14",
+              env={"HAIC_MONITOR_DRY_RUN": "1"})
+    assert res.returncode == 0, res.stderr
+    unit = res.stdout.split("### datasource", 1)[0]
+    start = [l for l in unit.splitlines() if l.startswith("ExecStart=")][0]
+    assert "-httpListenAddr=127.0.0.1:9428" in start and "-retentionPeriod=14d" in start and "-envflag.enable" in start
+    assert "password" not in start.lower()                       # credentials only in the environment file
+    for h in ("User=_victoria-logs", "EnvironmentFile=/etc/victoria-logs/haic.env", "ProtectSystem=strict",
+              "NoNewPrivileges=yes", "CapabilityBoundingSet="):
+        assert h in unit
+    ds = res.stdout.split("### datasource\n", 1)[1]
+    assert "type: victoriametrics-logs-datasource" in ds and "basicAuth: true" in ds
+
+
+def test_victoria_logs_pins():
+    script = (SBIN / "haic-monitor").read_text()
+    assert "VL_VERSION=v1.54.0" in script
+    assert "VL_ARCHIVE_SHA256=739e78c82294520b6079bc8a6ae32a1f9fb95a543092929a53a2fe9ab7383016" in script
+    assert "VL_BINARY_SHA256=46aaf57c79c30c81dd047f150fcedff065f182369fb9e65a0de4032f91d40005" in script
+
+
+@pytest.mark.parametrize("args", [
+    ("logs-setup",),                                             # --url is required
+    ("logs-setup", "--url", "http://logs.example.net/"),
+    ("logs-setup", "--url", "https://logs.example.net/", "--retention", "x"),
+    ("logs-export",), ("logs-export", "age1short"),
+])
+def test_logs_rejects(args):
+    res = run("haic-monitor", *args, env={"HAIC_MONITOR_DRY_RUN": "1"})
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
+@pytest.mark.parametrize("args", [("logs-setup", "x"), ("logs-remove", "x")])
+def test_agent_logs_rejects(args):
+    res = run("haic-agent", *args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
+def test_logs_link_hands_over_only_ciphertext(fake):
+    server, calls, sealed, tmp = fake
+    asyncio.run(server.logs_link(agent="owl", collector="cat"))
+    assert [c[:3] for c in calls] == [
+        ("owl", "haic-secret", ("pubkey",)),
+        ("cat", "haic-monitor", ("logs-export", "age1" + "q" * 58)),
+        ("owl", "haic-agent", ("logs-setup",)),
+    ]
+    assert "AGENTCREDS" not in (tmp / "audit.jsonl").read_text()

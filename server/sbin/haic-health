@@ -168,13 +168,15 @@ else
 fi
 
 # ---------------------------------------------------------------- services
-for svc in nginx named mariadb fail2ban restic-rest-server victoria-metrics grafana-server prometheus-node-exporter; do
+for svc in nginx named mariadb fail2ban restic-rest-server victoria-metrics grafana-server prometheus-node-exporter victoria-logs systemd-journal-upload; do
     installed "$svc" || continue
     # rest-server only where this is a backup host (the package stays after
     # haic-backuphost remove), likewise the monitoring services
     [ "$svc" != restic-rest-server ] || [ -s /etc/haic/backup-server.conf ] || continue
     case "$svc" in victoria-metrics|grafana-server) [ -s /etc/haic/monitoring.conf ] || continue ;; esac
     [ "$svc" != prometheus-node-exporter ] || [ -f /etc/systemd/system/prometheus-node-exporter.service.d/haic.conf ] || continue
+    [ "$svc" != victoria-logs ] || grep -qs '^LOGS_URL=.' /etc/haic/monitoring.conf || continue
+    [ "$svc" != systemd-journal-upload ] || [ -f /etc/systemd/journal-upload.conf.d/haic.conf ] || continue
     if active "$svc"; then out ok "service:$svc" active; else out crit "service:$svc" "$(systemctl is-active "$svc" 2>/dev/null || true)"; fi
 done
 for unit in /lib/systemd/system/php*-fpm.service; do
@@ -360,6 +362,20 @@ if [ -s /etc/haic/monitoring.conf ]; then
             *) out warn "monitoring-target:$n" "no data yet" ;;
         esac
     done
+    if grep -qs '^LOGS_URL=.' /etc/haic/monitoring.conf && [ -f /etc/victoria-logs/haic.env ]; then
+        # logs received in the last hour, per host (credentials via curl's config on stdin)
+        vl_user=$(sed -n 's/^httpAuth_username=//p' /etc/victoria-logs/haic.env)
+        vl_pass=$(sed -n 's/^httpAuth_password=//p' /etc/victoria-logs/haic.env)
+        hosts=$(curl -s --max-time 10 -K - http://127.0.0.1:9428/select/logsql/query \
+            --data-urlencode 'query=_time:1h | stats by (_HOSTNAME) count() as n' <<<"user = \"$vl_user:$vl_pass\"" 2>/dev/null \
+            | grep -o '"_HOSTNAME":"[^"]*"' | cut -d'"' -f4 | sort -u | tr '\n' ' ' || true)
+        unset vl_pass
+        if [ -n "$hosts" ]; then
+            out ok monitoring-logs "logs in the last hour from: ${hosts% }"
+        else
+            out warn monitoring-logs "no logs received in the last hour"
+        fi
+    fi
 fi
 
 # ---------------------------------------------------------------- fail2ban

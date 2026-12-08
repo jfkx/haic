@@ -59,6 +59,13 @@ otherwise go unread in /var/mail/root.
   TLS + password, port 9100 opened only for the collector's address
   (`collector_ip` if its traffic comes from another address, e.g. behind NAT),
   credentials handed over sealed. Link the collector itself too.
+- Logs: `logs_setup <collector> url=https://<logs host>/` (VictoriaLogs,
+  official release with pinned SHA-256, password required; Grafana data
+  source), `proxy_set <logs host> 127.0.0.1:9428` with HTTPS and an allowlist
+  of the servers' addresses, then `logs_link <server> <collector>` – the
+  server's whole journal (nginx, PHP, bind, haic, sshd …) from now on; the
+  ingest credentials travel sealed. In Grafana: Explore → VictoriaLogs, e.g.
+  `_HOSTNAME:owl* AND _SYSTEMD_UNIT:nginx.service`. `logs_unlink` stops it.
 - `monitoring_status <collector>` shows each server up/down;
   `monitoring_unlink` stops monitoring one. haic-health's results appear in
   Grafana (`haic_health_status`), alerts still come from haic-health.

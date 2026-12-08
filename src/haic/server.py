@@ -28,7 +28,7 @@ sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_ro
 guard_setup/unban, account_create/delete, alerts_set/remove/test/summary,
 backup_setup/run/restore/disable, backup_server_setup, backup_link,
 backup_server_client_delete, backup_server_remove,
-monitoring_setup/link/unlink/admin_reset/remove;
+monitoring_setup/link/unlink/admin_reset/remove, logs_setup/link/unlink;
 all others are read-only.
 """
 
@@ -1064,6 +1064,40 @@ async def monitoring_admin_reset(server: str, new_password: bool = False) -> str
     new_password=True generates a new one first."""
     args = ["admin-reset"] + (["--new"] if new_password else [])
     return _text(await _helper(server, "haic-monitor", *args, timeout=120))
+
+
+@write_tool(WRITE)
+async def logs_setup(server: str, url: str, retention_days: int = 30) -> str:
+    """Add central logs to the monitoring collector: VictoriaLogs (official
+    release, version and SHA-256 pinned; 127.0.0.1:9428, password required)
+    and its Grafana data source. url: the address the servers send their
+    journal to (https://logs.example.net/) – then proxy_set that hostname to
+    127.0.0.1:9428 with HTTPS and an allowlist of the servers' addresses.
+    Then logs_link for each server. Requires monitoring_setup first."""
+    args = ["logs-setup", "--url", url, "--retention", str(retention_days)]
+    return _text(await _helper(server, "haic-monitor", *args, timeout=900))
+
+
+@write_tool(WRITE)
+async def logs_link(agent: str, collector: str) -> str:
+    """Send a server's journal (all services, haic included) to the collector:
+    systemd-journal-upload over HTTPS, starting now (not the whole history);
+    the ingest URL with its credentials travels sealed. The server must be
+    on the allowlist of the collector's logs proxy site."""
+    pub = await _helper(agent, "haic-secret", "pubkey")
+    if not pub.ok:
+        raise _error(pub)
+    sealed = await _helper(collector, "haic-monitor", "logs-export", pub.stdout.strip())
+    if not sealed.ok:
+        raise _error(sealed)
+    return _text(await _helper(agent, "haic-agent", "logs-setup", input=sealed.stdout.encode(), timeout=600))
+
+
+@write_tool(DESTRUCTIVE)
+async def logs_unlink(agent: str) -> str:
+    """Stop sending a server's journal to the collector (upload stopped,
+    ingest credentials deleted). Logs already sent stay until retention."""
+    return _text(await _helper(agent, "haic-agent", "logs-remove"))
 
 
 @write_tool(DESTRUCTIVE)
