@@ -103,7 +103,7 @@ cmd_setup() {
         apt-get update -q
         apt-get install -y -q -o DPkg::Lock::Timeout=120 -- "${missing[@]}"
     fi
-    /usr/local/sbin/haic-secret pubkey >/dev/null
+    /usr/local/sbin/haic-secret pubkey >/dev/null || fail "cannot create this server's transport key (haic-secret pubkey)"
     install -d -m 750 -o "$RUSER" -g "$RUSER" "$dir"
     chown -R "$RUSER:$RUSER" "$dir"
     install -d -m 700 "$CLIENTS" "$STATE"
