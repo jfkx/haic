@@ -151,3 +151,20 @@ def test_audit_redacts_secret_args(tmp_path, monkeypatch):
     entry = json.loads((tmp_path / "a.jsonl").read_text())
     assert entry["args"] == {"server": "web1", "channel": "ntfy", "url": "<redacted>", "token": "<redacted>"}
     audit._logger = None
+
+
+def test_run_writes_metrics(tmp_path):
+    tf = tmp_path / "textfile"
+    tf.mkdir()
+    f = tmp_path / "input"
+    f.write_text('ok\tdisk\t50% used\nwarn\tcert:a.cz\t15 days\ncrit\tservice:nginx\tfailed\nok\tweird"name\\x\tok\n')
+    env = {**os.environ, "HAIC_HEALTH_STATE_DIR": str(tmp_path), "HAIC_HEALTH_INPUT": str(f), "HAIC_HEALTH_TEXTFILE": str(tf)}
+    res = subprocess.run([str(H), "run"], capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    m = (tf / "haic_health.prom").read_text()
+    assert 'haic_health_status{check="disk"} 0' in m
+    assert 'haic_health_status{check="cert:a.cz"} 1' in m
+    assert 'haic_health_status{check="service:nginx"} 2' in m
+    assert 'haic_health_status{check="weird\\"name\\\\x"} 0' in m
+    assert "haic_health_last_run_timestamp_seconds " in m
+    assert not list(tf.glob(".haic_health.*"))                  # written atomically

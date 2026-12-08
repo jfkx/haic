@@ -168,11 +168,13 @@ else
 fi
 
 # ---------------------------------------------------------------- services
-for svc in nginx named mariadb fail2ban restic-rest-server; do
+for svc in nginx named mariadb fail2ban restic-rest-server victoria-metrics grafana-server prometheus-node-exporter; do
     installed "$svc" || continue
     # rest-server only where this is a backup host (the package stays after
-    # haic-backuphost remove)
+    # haic-backuphost remove), likewise the monitoring services
     [ "$svc" != restic-rest-server ] || [ -s /etc/haic/backup-server.conf ] || continue
+    case "$svc" in victoria-metrics|grafana-server) [ -s /etc/haic/monitoring.conf ] || continue ;; esac
+    [ "$svc" != prometheus-node-exporter ] || [ -f /etc/systemd/system/prometheus-node-exporter.service.d/haic.conf ] || continue
     if active "$svc"; then out ok "service:$svc" active; else out crit "service:$svc" "$(systemctl is-active "$svc" 2>/dev/null || true)"; fi
 done
 for unit in /lib/systemd/system/php*-fpm.service; do
@@ -345,6 +347,21 @@ if [ -s /etc/haic/backup-server.conf ]; then
     done
 fi
 
+# ---------------------------------------------------------------- monitoring collector (role monitoring)
+if [ -s /etc/haic/monitoring.conf ]; then
+    for f in /etc/victoria-metrics/haic/*.target; do
+        [ -e "$f" ] || continue
+        n=$(basename "$f" .target)
+        up=$(curl -fsG --max-time 5 http://127.0.0.1:8428/api/v1/query --data-urlencode "query=up{job=\"haic-$n\"}" 2>/dev/null \
+            | grep -o '"value":\[[^]]*\]' | grep -o '"[01]"' | tr -d '"' || true)
+        case "$up" in
+            1) out ok "monitoring-target:$n" "scraped" ;;
+            0) out warn "monitoring-target:$n" "not reachable (agent down, firewall or credentials)" ;;
+            *) out warn "monitoring-target:$n" "no data yet" ;;
+        esac
+    done
+fi
+
 # ---------------------------------------------------------------- fail2ban
 if command -v fail2ban-client >/dev/null && active fail2ban; then
     jails=$(fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p')
@@ -407,16 +424,44 @@ send() { # <title> <priority 1-5> <tags> ; body on stdin
 
 have_channels() { [ -n "$(conf_get NTFY_URL)$(conf_get DISCORD_WEBHOOK)" ]; }
 
+# On a monitored server (haic-agent): the checks as metrics for node-exporter's
+# textfile collector – haic_health_status{check} 0 ok / 1 warn / 2 crit.
+write_metrics() { # <checks>
+    local dir=/var/lib/prometheus/node-exporter
+    if [ "$test_mode" = 1 ]; then
+        dir=${HAIC_HEALTH_TEXTFILE:-}
+        [ -n "$dir" ] || return 0
+    else
+        [ -f /etc/systemd/system/prometheus-node-exporter.service.d/haic.conf ] && [ -d "$dir" ] || return 0
+    fi
+    local tmp
+    tmp=$(mktemp "$dir/.haic_health.XXXXXX")
+    {
+        echo "# HELP haic_health_status haic-health check: 0 ok, 1 warn, 2 crit"
+        echo "# TYPE haic_health_status gauge"
+        awk -F'\t' 'NF >= 2 { v = ($1 == "crit") ? 2 : ($1 == "warn") ? 1 : 0
+                     c = $2; gsub(/\\/, "\\\\", c); gsub(/"/, "\\\"", c)
+                     printf "haic_health_status{check=\"%s\"} %d\n", c, v }' <<<"$1"
+        echo "# HELP haic_health_last_run_timestamp_seconds time of the last haic-health run"
+        echo "# TYPE haic_health_last_run_timestamp_seconds gauge"
+        echo "haic_health_last_run_timestamp_seconds $(date +%s)"
+    } > "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$dir/haic_health.prom"
+}
+
 cmd_run() {
-    local host current prev new resolved
+    local host current prev new resolved all
     host=$(hostname -f 2>/dev/null || hostname)
     install -d -m 700 "$STATE_DIR"
     current=$(mktemp)
     if [ "$test_mode" = 1 ] && [ -n "${HAIC_HEALTH_INPUT:-}" ]; then
-        awk -F'\t' '$1 != "ok" { print $1 "\t" $2 "\t" $3 }' "$HAIC_HEALTH_INPUT" | sort -t$'\t' -k2,2 > "$current"
+        all=$(cat "$HAIC_HEALTH_INPUT")
     else
-        run_checks | awk -F'\t' '$1 != "ok" { print $1 "\t" $2 "\t" $3 }' | sort -t$'\t' -k2,2 > "$current"
+        all=$(run_checks || true)
     fi
+    awk -F'\t' '$1 != "ok" { print $1 "\t" $2 "\t" $3 }' <<<"$all" | sort -t$'\t' -k2,2 > "$current"
+    write_metrics "$all"
     prev="$STATE_DIR/problems"
     [ -f "$prev" ] || : > "$prev"
 

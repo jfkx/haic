@@ -71,6 +71,8 @@ Roles (defined in the instance inventory; a server can have several):
 | `dns-secondary` | bind9 secondary – separate server, zones via AXFR/IXFR with TSIG; views: internal (resolver + internal zones) / external |
 | `acme` | certbot (Let's Encrypt, DNS-01 via RFC2136) |
 | `backup` | restic rest-server (append-only) for the other servers' backups |
+| `monitoring` | collector: VictoriaMetrics + Grafana |
+| `monitoring-agent` | node-exporter (TLS + basic auth) scraped by the collector |
 
 Code must not assume that all services run on one machine – always work
 with roles from the inventory, never with a hard-coded hostname.

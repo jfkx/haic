@@ -48,6 +48,21 @@ otherwise go unread in /var/mail/root.
   `db_restore`) – ask first.
 - haic-health `backup`: warn after 36 h without a snapshot, crit after 72 h.
 
+## Monitoring (roles monitoring, monitoring-agent)
+
+- Collector: `monitoring_setup <server> url=https://<grafana host>/` –
+  VictoriaMetrics + Grafana (provisioned haic dashboard), both on
+  127.0.0.1; then `proxy_set <grafana host> 127.0.0.1:3000` with HTTPS and an
+  allowlist. The Grafana admin password is in /etc/grafana/haic-admin-password
+  (root only) – the user reads it there; never read or show it.
+- `monitoring_link <server> <collector>` monitors a server: node-exporter with
+  TLS + password, port 9100 opened only for the collector's address
+  (`collector_ip` if its traffic comes from another address, e.g. behind NAT),
+  credentials handed over sealed. Link the collector itself too.
+- `monitoring_status <collector>` shows each server up/down;
+  `monitoring_unlink` stops monitoring one. haic-health's results appear in
+  Grafana (`haic_health_status`), alerts still come from haic-health.
+
 ## Updates
 
 - `auto_updates_set enabled=true` (after asking; default 04:30 server time):
