@@ -26,7 +26,7 @@ site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban, account_create/delete, alerts_set/remove/test/summary,
 backup_setup/run/restore/disable, backup_server_setup, backup_link,
-backup_server_client_delete;
+backup_server_client_delete, backup_server_remove;
 all others are read-only.
 """
 
@@ -880,6 +880,15 @@ async def backup_server_status(server: str) -> str:
     status = _text(await _helper(server, "haic-backuphost", "status"))
     clients = _text(await _helper(server, "haic-backuphost", "client-list"))
     return status + "\n--- clients\n" + (clients or "none")
+
+
+@write_tool(DESTRUCTIVE)
+async def backup_server_remove(server: str) -> str:
+    """Stop a backup host: rest-server stopped and disabled, all logins,
+    stored passwords and prune/check timers removed. The backup data and
+    the packages stay (delete the data by hand if it is not needed). Ask
+    first – clients can no longer back up."""
+    return _text(await _helper(server, "haic-backuphost", "remove"))
 
 
 @write_tool(DESTRUCTIVE)

@@ -8,6 +8,7 @@
 #   haic-backuphost client-add            (sealed credentials on stdin, from haic-backup export)
 #   haic-backuphost client-list
 #   haic-backuphost client-del <user>
+#   haic-backuphost remove                   (stop serving backups; data and packages stay)
 #   haic-backuphost prune <user>          (timer, daily 12:00)
 #   haic-backuphost check <user>          (timer, Sundays 13:00)
 #
@@ -49,6 +50,11 @@ if [ "$(id -u)" -ne 0 ] && [ "${HAIC_BACKUPHOST_DRY_RUN:-}" = 1 ]; then
 fi
 
 conf_get() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" || true; }
+
+# Logins in the htpasswd file – Debian's file starts with a comment header.
+clients() {
+    grep -v '^[[:space:]]*#' "$HTPASSWD" 2>/dev/null | sed -n 's/^\([a-z0-9][a-z0-9_-]\{0,31\}\):.*/\1/p' || true
+}
 require_setup() { [ -s "$CONF" ] || fail "backup host not set up – run: haic-backuphost setup <data-dir>"; }
 
 render_dropin() { # <dir> <listen> <quota GB|empty>
@@ -149,7 +155,7 @@ cmd_client_add() {
 newest_snapshot_age() { # <user> – hours since the newest snapshot, empty if none
     local d f
     d="$(conf_get DATA_DIR)/$1/haic/snapshots"
-    f=$(find "$d" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1)
+    f=$(find "$d" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1 || true)
     [ -z "$f" ] || echo $(( ($(date +%s) - ${f%.*}) / 3600 ))
 }
 
@@ -157,7 +163,7 @@ cmd_client_list() {
     [ $# -eq 0 ] || die "usage: haic-backuphost client-list"
     require_setup
     local u a
-    for u in $(cut -d: -f1 "$HTPASSWD" 2>/dev/null); do
+    for u in $(clients); do
         a=$(newest_snapshot_age "$u")
         printf '%s size=%s last_snapshot=%s prune=%s check=%s\n' "$u" \
             "$(du -sh "$(conf_get DATA_DIR)/$u" 2>/dev/null | cut -f1 || echo -)" \
@@ -209,6 +215,26 @@ run_restic() { # <prune|check> <user>
     fi
 }
 
+cmd_remove() {
+    [ $# -eq 0 ] || die "usage: haic-backuphost remove"
+    [ "$dry_run" = 0 ] || die "remove has no dry run"
+    require_setup
+    audit "haic-backuphost remove"
+    local u
+    for u in $(clients); do
+        systemctl disable --now "haic-backup-prune@$u.timer" "haic-backup-check@$u.timer" >/dev/null 2>&1 || true
+        rm -f "${CLIENTS:?}/${u:?}.pass"
+        htpasswd -D "$HTPASSWD" "$u" >/dev/null 2>&1 || true
+    done
+    systemctl disable --now "$SVC" >/dev/null 2>&1 || true
+    rm -f "${DROPIN:?}" "$UNITS"/haic-backup-prune@.* "$UNITS"/haic-backup-check@.*
+    systemctl daemon-reload
+    local dir
+    dir=$(conf_get DATA_DIR)
+    rm -f "${CONF:?}"
+    echo "backup host removed: rest-server stopped and disabled, logins, passwords and timers removed; data kept in $dir (delete it by hand if not needed)"
+}
+
 cmd_status() {
     [ $# -eq 0 ] || die "usage: haic-backuphost status"
     if [ ! -s "$CONF" ]; then echo "configured=no"; return 0; fi
@@ -219,10 +245,10 @@ cmd_status() {
     echo "keep=$(conf_get KEEP)"
     echo "rest_server=$(systemctl is-active "$SVC" 2>/dev/null || true)"
     echo "disk_free=$(df -h --output=avail,pcent "$(conf_get DATA_DIR)" 2>/dev/null | tail -n 1 | awk '{ print $1 " (" $2 " used)" }')"
-    echo "clients=$(cut -d: -f1 "$HTPASSWD" 2>/dev/null | tr '\n' ' ')"
+    echo "clients=$(clients | tr '\n' ' ')"
 }
 
-[ $# -ge 1 ] || die "usage: haic-backuphost setup|status|client-add|client-list|client-del|prune|check"
+[ $# -ge 1 ] || die "usage: haic-backuphost setup|status|client-add|client-list|client-del|remove|prune|check"
 action=$1
 shift
 case "$action" in
@@ -231,6 +257,7 @@ case "$action" in
     client-add)  cmd_client_add "$@" ;;
     client-list) cmd_client_list "$@" ;;
     client-del)  cmd_client_del "$@" ;;
+    remove)      cmd_remove "$@" ;;
     prune)       [ $# -eq 1 ] || die "usage: haic-backuphost prune <user>"; run_restic prune "$1" ;;
     check)       [ $# -eq 1 ] || die "usage: haic-backuphost check <user>"; run_restic check "$1" ;;
     *)           die "action not allowed: $action" ;;
