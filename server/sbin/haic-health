@@ -168,7 +168,7 @@ else
 fi
 
 # ---------------------------------------------------------------- services
-for svc in nginx named mariadb fail2ban restic-rest-server victoria-metrics grafana-server prometheus-node-exporter victoria-logs systemd-journal-upload; do
+for svc in nginx named mariadb fail2ban restic-rest-server victoria-metrics grafana-server prometheus-node-exporter victoria-logs systemd-journal-upload haic-fail2ban-journal; do
     installed "$svc" || continue
     # rest-server only where this is a backup host (the package stays after
     # haic-backuphost remove), likewise the monitoring services
@@ -177,6 +177,7 @@ for svc in nginx named mariadb fail2ban restic-rest-server victoria-metrics graf
     [ "$svc" != prometheus-node-exporter ] || [ -f /etc/systemd/system/prometheus-node-exporter.service.d/haic.conf ] || continue
     [ "$svc" != victoria-logs ] || grep -qs '^LOGS_URL=.' /etc/haic/monitoring.conf || continue
     [ "$svc" != systemd-journal-upload ] || [ -f /etc/systemd/journal-upload.conf.d/haic.conf ] || continue
+    [ "$svc" != haic-fail2ban-journal ] || [ -f /etc/systemd/system/haic-fail2ban-journal.service ] || continue
     if active "$svc"; then out ok "service:$svc" active; else out crit "service:$svc" "$(systemctl is-active "$svc" 2>/dev/null || true)"; fi
 done
 for unit in /lib/systemd/system/php*-fpm.service; do
