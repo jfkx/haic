@@ -154,3 +154,29 @@ def test_backup_link_hands_over_only_ciphertext(monkeypatch, tmp_path):
     assert calls[2][:3] == ("cat", "haic-backuphost", ("client-add",)) and calls[2][3] == sealed.encode()
     assert "SEALED" not in (tmp_path / "audit.jsonl").read_text()       # never logged
     audit._logger = None
+
+
+def test_cert_link_hands_over_only_ciphertext(monkeypatch, tmp_path):
+    import asyncio
+    from haic import audit, remote, server
+
+    monkeypatch.setenv("HAIC_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    audit._logger = None
+    calls = []
+    sealed = "-----BEGIN AGE ENCRYPTED FILE-----\nACMEKEY\n-----END AGE ENCRYPTED FILE-----\n"
+
+    async def fake(srv, helper, *args, timeout=60, input=None):
+        calls.append((srv, helper, args, input))
+        if helper == "haic-secret":
+            return remote.Result(0, "age1" + "q" * 58 + "\n", "")
+        if helper == "haic-dns":
+            return remote.Result(0, sealed, "")
+        return remote.Result(0, "haic-acme key of the dns-primary stored", "")
+
+    monkeypatch.setattr(server, "_helper", fake)
+    out = asyncio.run(server.cert_link(acme_server="cat", dns_primary="wolf"))
+    assert out == "haic-acme key of the dns-primary stored"
+    assert calls[1][:3] == ("wolf", "haic-dns", ("acme-key-export", "age1" + "q" * 58))
+    assert calls[2][:3] == ("cat", "haic-cert", ("key-import",)) and calls[2][3] == sealed.encode()
+    assert "ACMEKEY" not in (tmp_path / "audit.jsonl").read_text()
+    audit._logger = None

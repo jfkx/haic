@@ -244,3 +244,47 @@ def test_existing_site_with_other_php_version_warns():
     site = next(s for s in steps if s.name == "site")
     assert site.status == "warning" and "runs PHP 8.4, requested 8.3" in site.detail
     assert srv.writes() == []
+
+
+SPLIT = """
+dns:
+  nameservers: [ns1.example.net, ns2.example.org]
+  contact: hostmaster@example.net
+servers:
+  dns1:
+    host: dns1.example.net
+    address: 192.0.2.53
+    roles: [dns-primary]
+  web1:
+    host: web1.example.net
+    address: 192.0.2.10
+    roles: [web, php, db, acme]
+"""
+
+
+def test_resolve_web_and_dns_primary_on_different_servers():
+    t = accounts.resolve(inventory.parse(SPLIT), "example.cz", php="8.4", database=True)
+    assert t.dns.name == "dns1" and t.web.name == "web1" and t.ipv4 == "192.0.2.10"
+
+
+def test_resolve_web_without_acme_explains_cert_link():
+    inv = SPLIT.replace("roles: [web, php, db, acme]", "roles: [web, php, db]")
+    with pytest.raises(accounts.AccountError, match="cert_link web1 dns1"):
+        accounts.resolve(inventory.parse(inv), "example.cz", php="8.4", database=False)
+
+
+def test_split_account_issues_certificate_on_the_web_server():
+    class Split:
+        def __init__(self):
+            self.dns, self.web = FakeServer(), FakeServer()
+
+        async def __call__(self, server, helper, *args, timeout=60, input=None):
+            target = self.web if (server.name == "web1" or helper in ("haic-web", "haic-db", "haic-cert")) else self.dns
+            return await target(server, helper, *args, timeout=timeout)
+
+    t = accounts.resolve(inventory.parse(SPLIT), "example.cz", php="8.4", database=False)
+    srv = Split()
+    steps = run(accounts.create(srv, t))
+    assert {s.name: s.status for s in steps}["certificate"] == "done"
+    assert "example.cz" in srv.web.certs and not srv.dns.certs
+    assert "example.cz" in srv.dns.zones

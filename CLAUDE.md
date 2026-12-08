@@ -110,8 +110,11 @@ with roles from the inventory, never with a hard-coded hostname.
 
 ### TLS certificates
 - Let's Encrypt, including **wildcard** certificates → DNS-01 challenge.
-- On the `acme` server: `certbot` + `python3-certbot-dns-rfc2136`; TXT
-  records `_acme-challenge` are written via dynamic update (TSIG) to bind9.
+- On the `acme` server (= where nginx runs): `certbot` +
+  `python3-certbot-dns-rfc2136`; TXT records `_acme-challenge` are written
+  via dynamic update (TSIG) to bind9 on the dns-primary – locally, or over
+  the network when the web server is another machine (the haic-acme key is
+  handed over sealed: `cert_link`).
 - The ACME TSIG key may only change `_acme-challenge` TXT records
   (`update-policy`), nothing else.
 - Renewal runs from certbot's systemd timer on the server; the deploy hook
