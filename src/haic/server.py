@@ -25,7 +25,8 @@ dns_zone_dnssec, dns_record_add/delete, dns_secondary_add/delete, cert_setup/iss
 site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban, account_create/delete, alerts_set/remove/test/summary,
-backup_setup/run/restore/disable;
+backup_setup/run/restore/disable, backup_server_setup, backup_link,
+backup_server_client_delete;
 all others are read-only.
 """
 
@@ -835,6 +836,57 @@ async def backup_restore(server: str, snapshot: str, path: str) -> str:
     /srv/www/<site>/web, /var/backups/haic/db/<dump>.sql.gz). Then put it back
     with the right tool (e.g. db_restore for a dump) – ask first."""
     return _text(await _helper(server, "haic-backup", "restore", snapshot, path, timeout=3600))
+
+
+@write_tool(WRITE)
+async def backup_server_setup(
+    server: str, data_dir: str, listen: str = "127.0.0.1:8000", quota_gb: int | None = None, keep: str = "7/4/6"
+) -> str:
+    """Make a server a backup host (role backup): Debian's restic-rest-server
+    with --append-only --private-repos on listen (local; put a proxy site
+    with TLS and an allowlist in front: proxy_set … max_body_mb=256), data
+    in data_dir (below /srv, /mnt, /media, /data, /backup or
+    /var/backups), optional quota, retention keep = daily/weekly/monthly
+    (prune daily 12:00, check weekly – both here, as the rest-server user).
+    Then link clients with backup_link."""
+    args = ["setup", data_dir, "--listen", listen, "--keep", keep]
+    if quota_gb:
+        args += ["--quota", str(quota_gb)]
+    return _text(await _helper(server, "haic-backuphost", *args, timeout=600))
+
+
+@write_tool(WRITE)
+async def backup_link(client: str, backup_server: str) -> str:
+    """Give a backup client (configured with backup_setup) its login on a
+    backup host (backup_server_setup) in one step: the client's credentials
+    are sealed for the backup host's transport key and handed over without
+    ever being shown – the backup host adds the rest-server login and keeps
+    the repository password for retention and checks. Then backup_run on
+    the client."""
+    pub = await _helper(backup_server, "haic-secret", "pubkey")
+    if not pub.ok:
+        raise _error(pub)
+    sealed = await _helper(client, "haic-backup", "export", pub.stdout.strip())
+    if not sealed.ok:
+        raise _error(sealed)
+    return _text(await _helper(backup_server, "haic-backuphost", "client-add",
+                               input=sealed.stdout.encode(), timeout=120))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def backup_server_status(server: str) -> str:
+    """Backup host: data directory, listen address, quota, retention, rest-server
+    state, free disk, and per client size, last snapshot, last prune/check."""
+    status = _text(await _helper(server, "haic-backuphost", "status"))
+    clients = _text(await _helper(server, "haic-backuphost", "client-list"))
+    return status + "\n--- clients\n" + (clients or "none")
+
+
+@write_tool(DESTRUCTIVE)
+async def backup_server_client_delete(server: str, user: str) -> str:
+    """Remove a client's login, timers and stored password from a backup host
+    – it cannot back up any more; its data stays on disk."""
+    return _text(await _helper(server, "haic-backuphost", "client-del", user))
 
 
 @write_tool(WRITE)

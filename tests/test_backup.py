@@ -56,6 +56,11 @@ def test_default_user_and_prefix():
         ("restore", "latest;id", "/srv/www"),
         ("restore", "latest", "/srv/wwwx"),
         ("disable", "x"),
+        ("export",),
+        ("export", "age1short"),
+        ("export", "AGE1" + "q" * 58),
+        ("export", "age1" + "b" * 58),                     # b is not in the bech32 alphabet
+        ("export", "age1" + "q" * 58, "x"),
         ("exec", "id"),
         (),
     ],
@@ -63,3 +68,89 @@ def test_default_user_and_prefix():
 def test_rejects(args):
     res = run(*args)
     assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
+# ---------------------------------------------------------------- backup host
+
+BS = Path(__file__).resolve().parents[1] / "server" / "sbin" / "haic-backuphost"
+SECRET = Path(__file__).resolve().parents[1] / "server" / "sbin" / "haic-secret"
+
+
+def bs(*args):
+    return subprocess.run([str(BS), *args], capture_output=True, text=True,
+                          env={**os.environ, "HAIC_BACKUPHOST_DRY_RUN": "1"})
+
+
+def test_backup_server_dropin():
+    res = bs("setup", "/mnt/media/volumes/restic-backup/", "--quota", "1000", "--listen", "127.0.0.1:8001")
+    assert res.returncode == 0, res.stderr
+    start = [l for l in res.stdout.splitlines() if l.startswith("ExecStart=/")][0]
+    assert "--path /mnt/media/volumes/restic-backup " in start and "--listen 127.0.0.1:8001" in start
+    assert "--append-only --private-repos" in start and f"--max-size {1000 * 1024 ** 3}" in start
+    assert "ReadWritePaths=/mnt/media/volumes/restic-backup" in res.stdout and "keep=7/4/6" in res.stdout
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("setup",),
+        ("setup", "/etc/x"),
+        ("setup", "/"),
+        ("setup", "/mnt"),
+        ("setup", "/mnt/a/../../etc"),
+        ("setup", "/mnt/a b"),
+        ("setup", "/mnt/x", "--listen", "0.0.0.0:8000"),
+        ("setup", "/mnt/x", "--listen", "8.8.8.8:8000"),
+        ("setup", "/mnt/x", "--listen", "127.0.0.1:99999"),
+        ("setup", "/mnt/x", "--quota", "0"),
+        ("setup", "/mnt/x", "--quota", "1T"),
+        ("setup", "/mnt/x", "--keep", "7"),
+        ("setup", "/mnt/x", "--keep", "7/4/6;id"),
+        ("setup", "/mnt/x", "--append-only=false"),
+        ("client-add", "x"),
+        ("client-list", "x"),
+        ("client-del",),
+        ("client-del", "../x"),
+        ("prune", "../x"),
+        ("check",),
+        ("status", "x"),
+        ("exec", "id"),
+        (),
+    ],
+)
+def test_backup_server_rejects(args):
+    res = bs(*args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
+@pytest.mark.parametrize("args", [(), ("pubkey", "x"), ("decrypt",), ("export",)])
+def test_secret_rejects(args):
+    res = subprocess.run([str(SECRET), *args], capture_output=True, text=True)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
+def test_backup_link_hands_over_only_ciphertext(monkeypatch, tmp_path):
+    import asyncio
+    from haic import audit, remote, server
+
+    monkeypatch.setenv("HAIC_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    audit._logger = None
+    calls = []
+    sealed = "-----BEGIN AGE ENCRYPTED FILE-----\nSEALED\n-----END AGE ENCRYPTED FILE-----\n"
+
+    async def fake(srv, helper, *args, timeout=60, input=None):
+        calls.append((srv, helper, args, input))
+        if helper == "haic-secret":
+            return remote.Result(0, "age1" + "q" * 58 + "\n", "")
+        if helper == "haic-backup":
+            return remote.Result(0, sealed, "")
+        return remote.Result(0, "client owl: login added", "")
+
+    monkeypatch.setattr(server, "_helper", fake)
+    out = asyncio.run(server.backup_link(client="owl", backup_server="cat"))
+    assert out == "client owl: login added"
+    assert calls[0][:3] == ("cat", "haic-secret", ("pubkey",))
+    assert calls[1][:3] == ("owl", "haic-backup", ("export", "age1" + "q" * 58))
+    assert calls[2][:3] == ("cat", "haic-backuphost", ("client-add",)) and calls[2][3] == sealed.encode()
+    assert "SEALED" not in (tmp_path / "audit.jsonl").read_text()       # never logged
+    audit._logger = None

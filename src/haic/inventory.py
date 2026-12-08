@@ -10,7 +10,7 @@ import yaml
 
 from . import config
 
-ROLES = frozenset({"web", "php", "db", "dns-primary", "dns-secondary", "acme"})
+ROLES = frozenset({"web", "php", "db", "dns-primary", "dns-secondary", "acme", "backup"})
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.:-]+$")
