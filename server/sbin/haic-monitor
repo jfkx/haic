@@ -8,6 +8,7 @@
 #   haic-monitor target-add <name> <address>     (sealed agent credentials on stdin)
 #   haic-monitor target-list
 #   haic-monitor target-del <name>
+#   haic-monitor admin-reset [--new]               (Grafana admin password from the file)
 #   haic-monitor remove
 #
 # VictoriaMetrics (Debian package) listens on 127.0.0.1:8428 and scrapes
@@ -19,7 +20,10 @@
 # allowlist in front: haic-web proxy-set), has sign-up, anonymous access,
 # analytics and update checks off, and gets the data source and the haic
 # dashboard provisioned. The admin password is generated on the first setup
-# into /etc/grafana/haic-admin-password (root only) and never shown.
+# into /etc/grafana/haic-admin-password (root only, no ambiguous characters
+# such as l/I/1/0/O) and never shown; setup and admin-reset set it in
+# Grafana's database explicitly (Grafana applies the configured password only
+# when it creates the database). admin-reset --new generates a new one.
 # remove stops both and deletes the haic configuration; data and packages stay.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -166,6 +170,39 @@ render_dashboard() {
 EOF
 }
 
+gen_password() { # 32 characters without l I 1 0 O o
+    head -c 96 /dev/urandom | base64 -w0 | tr -dc 'A-HJ-NP-Za-km-np-z2-9' | head -c 32
+}
+
+# Set Grafana's admin password from the file – Grafana itself applies the
+# configured password only when it creates its database.
+apply_admin_password() {
+    local cli=/usr/share/grafana/bin/grafana
+    [ -x "$cli" ] || cli=$(command -v grafana) || fail "grafana command not found"
+    setpriv --reuid=grafana --regid=grafana --init-groups \
+        "$cli" cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini \
+        admin reset-admin-password --password-from-stdin < "$GF_PASS" >/dev/null 2>&1 \
+        || fail "cannot set Grafana's admin password"
+    local code
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -K - <<<"user = \"admin:$(cat "$GF_PASS")\"" \
+        http://127.0.0.1:3000/api/user || true)
+    [ "$code" = 200 ] || fail "Grafana does not accept the admin password from $GF_PASS (HTTP $code)"
+}
+
+cmd_admin_reset() {
+    [ $# -le 1 ] || die "usage: haic-monitor admin-reset [--new]"
+    [ $# -eq 0 ] || [ "$1" = --new ] || die "usage: haic-monitor admin-reset [--new]"
+    [ "$dry_run" = 0 ] || die "admin-reset has no dry run"
+    require_setup
+    audit "haic-monitor admin-reset $*"
+    if [ "${1:-}" = --new ] || [ ! -s "$GF_PASS" ]; then
+        install -o root -g grafana -m 640 /dev/null "$GF_PASS"
+        gen_password > "$GF_PASS"
+    fi
+    apply_admin_password
+    echo "Grafana admin password set from $GF_PASS (root only – never shown here); login works"
+}
+
 reload_vm() { systemctl kill -s HUP "$VM" 2>/dev/null || systemctl restart "$VM"; }
 
 install_grafana() {
@@ -222,7 +259,7 @@ cmd_setup() {
 
     if [ ! -s "$GF_PASS" ]; then
         install -o root -g grafana -m 640 /dev/null "$GF_PASS"
-        head -c 48 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | head -c 32 > "$GF_PASS"
+        gen_password > "$GF_PASS"
     fi
     render_gf_dropin "$url" > "$GF_DROPIN"
     install -d -m 755 "$GF_PROV/datasources" "$GF_PROV/dashboards"
@@ -244,6 +281,7 @@ cmd_setup() {
     done
     systemctl is-active --quiet "$VM" || fail "VictoriaMetrics did not start: $(journalctl -u "$VM" -n 3 --no-pager -o cat | tr '\n' ' ')"
     systemctl is-active --quiet grafana-server || fail "Grafana did not start: $(journalctl -u grafana-server -n 3 --no-pager -o cat | tr '\n' ' ')"
+    apply_admin_password
     echo "monitoring ready: VictoriaMetrics on 127.0.0.1:8428 (retention ${retention} days), Grafana on 127.0.0.1:3000"
     echo "Grafana login: admin, password in $GF_PASS (root only – never shown here)"
     echo "next: proxy_set <grafana hostname> 127.0.0.1:3000 (HTTPS, allowlist), then monitoring_link for each server"
@@ -336,7 +374,7 @@ cmd_remove() {
     echo "kept: data in /var/lib/victoria-metrics and /var/lib/grafana, the packages, Grafana's apt source, $GF_PASS"
 }
 
-[ $# -ge 1 ] || die "usage: haic-monitor setup|status|target-add|target-list|target-del|remove"
+[ $# -ge 1 ] || die "usage: haic-monitor setup|status|target-add|target-list|target-del|admin-reset|remove"
 action=$1
 shift
 case "$action" in
@@ -346,5 +384,6 @@ case "$action" in
     target-list) cmd_target_list "$@" ;;
     target-del)  cmd_target_del "$@" ;;
     remove)      cmd_remove "$@" ;;
+    admin-reset) cmd_admin_reset "$@" ;;
     *)           die "action not allowed: $action" ;;
 esac
