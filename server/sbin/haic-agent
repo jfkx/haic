@@ -24,7 +24,10 @@
 # arrives sealed and contains the ingest credentials – the config is
 # readable only by root and the service (group systemd-journal, whose members
 # can read all logs anyway). The first start begins at the current end of
-# the journal, not with its whole history.
+# the journal, not with its whole history. While logs are shipped, nginx also
+# logs to the journal (haic-web re-renders its sites) and the new lines of
+# /var/log/fail2ban.log are passed into the journal (haic-fail2ban-journal,
+# tag "fail2ban") – fail2ban itself keeps its file (recidive reads it).
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
@@ -46,6 +49,29 @@ UNITS_RE='(nginx|named|mariadb|php[0-9.]+-fpm|fail2ban|ssh|restic-rest-server|vi
 configured() { [ -s "$WEBCONF" ] && [ -f "$DROPIN" ]; }
 
 UPLOAD_CONF=/etc/systemd/journal-upload.conf.d/haic.conf
+F2B_UNIT=/etc/systemd/system/haic-fail2ban-journal.service
+
+# nginx and fail2ban into the journal while it is shipped (on/off)
+journal_extras() { # on|off
+    if [ -x /usr/local/sbin/haic-web ] && [ -d /var/lib/haic/web ]; then
+        /usr/local/sbin/haic-web setup >/dev/null 2>&1 \
+            || echo "warning: nginx sites could not be re-rendered (haic-web setup)" >&2
+    fi
+    if [ "$1" = on ] && [ -f /var/log/fail2ban.log ]; then
+        printf '%s\n' "# Managed by haic-agent – fail2ban's log lines into the journal (central logs)." \
+            "[Unit]" "Description=haic: fail2ban log lines to the journal" "After=fail2ban.service" "" \
+            "[Service]" "ExecStart=/usr/bin/tail -n0 -F /var/log/fail2ban.log" "SyslogIdentifier=fail2ban" \
+            "StandardOutput=journal" "DynamicUser=yes" "SupplementaryGroups=adm" "ProtectSystem=strict" \
+            "ProtectHome=yes" "PrivateTmp=yes" "NoNewPrivileges=yes" "Restart=always" "RestartSec=10" "" \
+            "[Install]" "WantedBy=multi-user.target" > "$F2B_UNIT"
+        systemctl daemon-reload
+        systemctl enable --now haic-fail2ban-journal >/dev/null 2>&1 || echo "warning: haic-fail2ban-journal did not start" >&2
+    elif [ "$1" = off ] && [ -f "$F2B_UNIT" ]; then
+        systemctl disable --now haic-fail2ban-journal >/dev/null 2>&1 || true
+        rm -f "$F2B_UNIT"
+        systemctl daemon-reload
+    fi
+}
 UPLOAD_STATE_DIR=/var/lib/private/systemd/journal-upload
 IDENTITY=/etc/haic/transport/identity
 
@@ -84,7 +110,8 @@ cmd_logs_setup() {
     sleep 3
     systemctl is-active --quiet systemd-journal-upload \
         || fail "journal upload did not start: $(journalctl -u systemd-journal-upload -n 3 --no-pager -o cat | grep -v '@' | tr '\n' ' ')"
-    echo "logs: the journal is sent to the collector (systemd-journal-upload, from now on)"
+    journal_extras on
+    echo "logs: the journal is sent to the collector (systemd-journal-upload, from now on)$([ -d /var/lib/haic/web ] && echo ", nginx logs included")$([ -f "$F2B_UNIT" ] && echo ", fail2ban included")"
 }
 
 cmd_logs_remove() {
@@ -92,7 +119,8 @@ cmd_logs_remove() {
     audit "haic-agent logs-remove"
     systemctl disable --now systemd-journal-upload >/dev/null 2>&1 || true
     rm -f "${UPLOAD_CONF:?}"
-    echo "logs: journal upload stopped, ingest credentials deleted"
+    journal_extras off
+    echo "logs: journal upload stopped, ingest credentials deleted, nginx and fail2ban no longer log to the journal"
 }
 
 render_dropin() {

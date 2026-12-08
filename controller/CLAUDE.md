@@ -64,8 +64,12 @@ otherwise go unread in /var/mail/root.
   source), `proxy_set <logs host> 127.0.0.1:9428` with HTTPS and an allowlist
   of the servers' addresses, then `logs_link <server> <collector>` – the
   server's whole journal (nginx, PHP, bind, haic, sshd …) from now on; the
-  ingest credentials travel sealed. In Grafana: Explore → VictoriaLogs, e.g.
-  `_HOSTNAME:owl* AND _SYSTEMD_UNIT:nginx.service`. `logs_unlink` stops it.
+  ingest credentials travel sealed. While a server ships its logs, nginx
+  (access + error, tag `nginx`; access lines end with the host) and fail2ban
+  (tag `fail2ban`) log to the journal too – the files stay. In Grafana:
+  Explore → VictoriaLogs, e.g. `SYSLOG_IDENTIFIER:nginx "d4nd.cz" " 404 "`,
+  `SYSLOG_IDENTIFIER:fail2ban Ban`, `SYSLOG_IDENTIFIER:haic`,
+  `PRIORITY:<=3`. `logs_unlink` stops it.
 - `monitoring_status <collector>` shows each server up/down;
   `monitoring_unlink` stops monitoring one. haic-health's results appear in
   Grafana (`haic_health_status`), alerts still come from haic-health.

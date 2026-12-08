@@ -368,3 +368,17 @@ def test_proxy_http_open_defaults():
 def test_proxy_rejects(args):
     res = run("haic-web", *args)
     assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
+def test_nginx_logs_to_journal_only_while_shipped():
+    env = {**os.environ, "HAIC_WEB_DRY_RUN": "1"}
+    off = subprocess.run([str(SBIN / "haic-web"), "site-add", "example.cz", "8.4"], capture_output=True, text=True, env=env).stdout
+    on = subprocess.run([str(SBIN / "haic-web"), "site-add", "example.cz", "8.4"], capture_output=True, text=True,
+                        env={**env, "HAIC_WEB_TEST_JOURNAL": "1"}).stdout
+    assert "syslog:" not in off
+    assert on.count("access_log syslog:server=unix:/dev/log,tag=nginx,nohostname haic;") == 2       # main + subdomains
+    assert on.count("error_log syslog:server=unix:/dev/log,tag=nginx,nohostname warn;") == 2
+    assert on.count("access_log /var/log/nginx/example.cz.access.log haic;") == 2                   # files stay
+    proxy = subprocess.run([str(SBIN / "haic-web"), "proxy-set", "g.example.cz", "127.0.0.1:3000"],
+                           capture_output=True, text=True, env={**env, "HAIC_WEB_TEST_JOURNAL": "1"}).stdout
+    assert "access_log syslog:server=unix:/dev/log,tag=nginx,nohostname haic;" in proxy

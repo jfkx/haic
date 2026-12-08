@@ -78,6 +78,12 @@
 # config is not applied and the previous one stays. The result is written
 # for the user to conf/nginx.conf.status.
 #
+# Central logs: when the server ships its journal (haic-agent logs-setup),
+# nginx also logs to the journal (syslog via /dev/log, tag "nginx"; access
+# lines end with the host) – in addition to the files, which fail2ban and
+# tail_log read. haic-agent re-renders the sites when logs are switched on
+# or off.
+#
 # PHP limits per site (defaults 256 MB memory, 64 MB upload, 10 workers):
 # memory = memory_limit, upload = upload_max_filesize (post_max_size and
 # nginx client_max_body_size get 8 MB more for form fields), workers =
@@ -489,6 +495,17 @@ site_root() { # <site> <layout> – document root of the site and its aliases
     if [ "$2" = web ]; then printf '%s/%s/web/www/public' "$SITES_ROOT" "$1"; else printf '%s/%s/public' "$SITES_ROOT" "$1"; fi
 }
 
+# nginx logs to the journal too while the journal is shipped to a collector.
+journal_logs() {
+    if [ "$dry_run" = 1 ]; then [ "${HAIC_WEB_TEST_JOURNAL:-}" = 1 ]; else [ -f /etc/systemd/journal-upload.conf.d/haic.conf ]; fi
+}
+
+render_journal_logs() { # <access log format suffix> – lines with a leading newline (none when off)
+    journal_logs || return 0
+    printf '\n    access_log syslog:server=unix:/dev/log,tag=nginx,nohostname%s;' "$1"
+    printf '\n    error_log syslog:server=unix:/dev/log,tag=nginx,nohostname warn;'
+}
+
 render_server() { # <site> <php> <cert|-> <server_name> <root> <upload MB> [<validated user config>]
     local site=$1 php=$2 cert=$3 names=$4 root=$5 upload=$6 inc=${7:-} dir="$SITES_ROOT/$1" fmt=""
     local index="index.html" own_root=0
@@ -529,7 +546,7 @@ EOF
     [ -z "$index" ] || echo "    index $index;"
     cat <<EOF
     access_log /var/log/nginx/$site.access.log$fmt;
-    error_log /var/log/nginx/$site.error.log;
+    error_log /var/log/nginx/$site.error.log;$(render_journal_logs "$fmt")
     client_max_body_size $((upload + 8))m;
     # A symlink is followed only to files of its own owner (the site user).
     disable_symlinks if_not_owner from=$dir;
@@ -1404,7 +1421,7 @@ EOF
     cat <<EOF
 
     access_log /var/log/nginx/$name.access.log$fmt;
-    error_log /var/log/nginx/$name.error.log;
+    error_log /var/log/nginx/$name.error.log;$(render_journal_logs "$fmt")
     client_max_body_size $([ "$body" = 0 ] && echo 0 || echo "${body}m");
 
 EOF
