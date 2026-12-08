@@ -1,0 +1,350 @@
+#!/bin/bash
+# haic-monitor – monitoring collector (role monitoring): VictoriaMetrics
+# scrapes the agents (haic-agent), Grafana shows them.
+#
+# Usage:
+#   haic-monitor setup [--url <https://grafana-hostname/>] [--retention <days>]
+#   haic-monitor status
+#   haic-monitor target-add <name> <address>     (sealed agent credentials on stdin)
+#   haic-monitor target-list
+#   haic-monitor target-del <name>
+#   haic-monitor remove
+#
+# VictoriaMetrics (Debian package) listens on 127.0.0.1:8428 and scrapes
+# every agent over TLS (the agent's certificate pinned, name "haic-agent")
+# with basic auth; credentials arrive sealed for this server's transport key
+# (haic-secret) and are kept for the VictoriaMetrics user only.
+# Grafana comes from Grafana's apt repository – its signing key is pinned by
+# fingerprint – listens on 127.0.0.1:3000 (put a proxy site with TLS and an
+# allowlist in front: haic-web proxy-set), has sign-up, anonymous access,
+# analytics and update checks off, and gets the data source and the haic
+# dashboard provisioned. The admin password is generated on the first setup
+# into /etc/grafana/haic-admin-password (root only) and never shown.
+# remove stops both and deletes the haic configuration; data and packages stay.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive
+
+die() { echo "haic-monitor: $*" >&2; exit 2; }
+fail() { echo "haic-monitor: $*" >&2; exit 1; }
+audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
+CONF=/etc/haic/monitoring.conf
+TARGETS=/etc/victoria-metrics/haic
+SCRAPE=$TARGETS/scrape.yml
+VM=victoria-metrics
+VMUSER=_victoria-metrics
+VM_DROPIN=/etc/systemd/system/$VM.service.d/haic.conf
+GF_DROPIN=/etc/systemd/system/grafana-server.service.d/haic.conf
+GF_PASS=/etc/grafana/haic-admin-password
+GF_PROV=/etc/grafana/provisioning
+GF_DASH=/var/lib/grafana/dashboards/haic
+GF_KEYRING=/etc/apt/keyrings/grafana.gpg
+GF_LIST=/etc/apt/sources.list.d/haic-grafana.list
+GF_FINGERPRINT=B53AE77BADB630A683046005963FA27710458545
+IDENTITY=/etc/haic/transport/identity
+NAME_RE='^[a-z0-9][a-z0-9-]{0,31}$'
+IPV4_RE='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
+URL_RE='^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?/?$'
+
+dry_run=0
+if [ "$(id -u)" -ne 0 ] && [ "${HAIC_MONITOR_DRY_RUN:-}" = 1 ]; then
+    dry_run=1
+fi
+
+conf_get() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" || true; }
+require_setup() { [ -s "$CONF" ] || fail "monitoring not set up – run: haic-monitor setup"; }
+
+render_vm_dropin() { # <retention days>
+    printf '%s\n' "# Managed by haic-monitor." "[Service]" "ExecStart=" \
+        "ExecStart=/usr/bin/victoria-metrics -storageDataPath=/var/lib/victoria-metrics -httpListenAddr=127.0.0.1:8428 -retentionPeriod=${1}d -promscrape.config=$SCRAPE -promscrape.configCheckInterval=30s"
+}
+
+render_gf_dropin() { # <root url|empty>
+    printf '%s\n' "# Managed by haic-monitor." "[Service]" \
+        "Environment=GF_SERVER_HTTP_ADDR=127.0.0.1" "Environment=GF_SERVER_HTTP_PORT=3000" \
+        "Environment=GF_SECURITY_ADMIN_PASSWORD__FILE=$GF_PASS" "Environment=GF_USERS_ALLOW_SIGN_UP=false" \
+        "Environment=GF_AUTH_ANONYMOUS_ENABLED=false" "Environment=GF_ANALYTICS_REPORTING_ENABLED=false" \
+        "Environment=GF_ANALYTICS_CHECK_FOR_UPDATES=false" "Environment=GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false" \
+        "Environment=GF_NEWS_NEWS_FEED_ENABLED=false" "Environment=GF_SECURITY_COOKIE_SECURE=true"
+    [ -z "$1" ] || printf '%s\n' "Environment=GF_SERVER_ROOT_URL=$1"
+}
+
+render_scrape() { # one job per agent: pinned certificate, password file
+    printf '%s\n' "# Managed by haic-monitor – generated from $TARGETS/*.target." "global:" "  scrape_interval: 30s" "scrape_configs:"
+    local f n addr
+    for f in "$TARGETS"/*.target; do
+        [ -e "$f" ] || continue
+        n=$(basename "$f" .target)
+        addr=$(cat "$f")
+        printf '%s\n' "  - job_name: haic-$n" "    scheme: https" "    basic_auth:" "      username: haic-collector" \
+            "      password_file: $TARGETS/$n.pass" "    tls_config:" "      ca_file: $TARGETS/$n.crt" "      server_name: haic-agent" \
+            "    static_configs:" "      - targets: ['$addr:9100']" "        labels: {server: '$n'}"
+    done
+}
+
+render_datasource() {
+    cat <<'EOF'
+# Managed by haic-monitor.
+apiVersion: 1
+datasources:
+  - name: VictoriaMetrics
+    uid: haic-vm
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:8428
+    isDefault: true
+    editable: false
+EOF
+}
+
+render_dashboard_provider() {
+    cat <<EOF
+# Managed by haic-monitor.
+apiVersion: 1
+providers:
+  - name: haic
+    folder: haic
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: $GF_DASH
+EOF
+}
+
+# The haic dashboard: servers up, haic health problems, CPU, memory, disk,
+# load, network, failed services – per server (variable "server").
+render_dashboard() {
+    cat <<'EOF'
+{
+  "uid": "haic-servers",
+  "title": "haic – servers",
+  "tags": ["haic"],
+  "timezone": "browser",
+  "refresh": "1m",
+  "time": {"from": "now-24h", "to": "now"},
+  "schemaVersion": 39,
+  "templating": {"list": [
+    {"name": "server", "type": "query", "datasource": {"type": "prometheus", "uid": "haic-vm"},
+     "query": "label_values(up{job=~\"haic-.*\"}, server)", "refresh": 2, "includeAll": true, "multi": true,
+     "current": {"text": "All", "value": "$__all"}}
+  ]},
+  "panels": [
+    {"id": 1, "type": "stat", "title": "Reachable", "gridPos": {"x": 0, "y": 0, "w": 8, "h": 5},
+     "datasource": {"type": "prometheus", "uid": "haic-vm"},
+     "targets": [{"refId": "A", "expr": "up{job=~\"haic-.*\", server=~\"$server\"}", "legendFormat": "{{server}}"}],
+     "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {"0": {"text": "down", "color": "red"}, "1": {"text": "up", "color": "green"}}}],
+                                  "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}]}}},
+     "options": {"colorMode": "background", "reduceOptions": {"calcs": ["lastNotNull"]}}},
+    {"id": 2, "type": "table", "title": "haic health – warnings (1) and critical (2)", "gridPos": {"x": 8, "y": 0, "w": 16, "h": 5},
+     "datasource": {"type": "prometheus", "uid": "haic-vm"},
+     "targets": [{"refId": "A", "expr": "haic_health_status{server=~\"$server\"} > 0", "format": "table", "instant": true}],
+     "transformations": [{"id": "organize", "options": {"excludeByName": {"Time": true, "__name__": true, "job": true, "instance": true}}}]},
+    {"id": 3, "type": "timeseries", "title": "CPU used %", "gridPos": {"x": 0, "y": 5, "w": 12, "h": 8},
+     "datasource": {"type": "prometheus", "uid": "haic-vm"}, "fieldConfig": {"defaults": {"unit": "percent", "max": 100, "min": 0}},
+     "targets": [{"refId": "A", "expr": "100 - avg by (server) (rate(node_cpu_seconds_total{mode=\"idle\", server=~\"$server\"}[5m])) * 100", "legendFormat": "{{server}}"}]},
+    {"id": 4, "type": "timeseries", "title": "Memory used %", "gridPos": {"x": 12, "y": 5, "w": 12, "h": 8},
+     "datasource": {"type": "prometheus", "uid": "haic-vm"}, "fieldConfig": {"defaults": {"unit": "percent", "max": 100, "min": 0}},
+     "targets": [{"refId": "A", "expr": "(1 - node_memory_MemAvailable_bytes{server=~\"$server\"} / node_memory_MemTotal_bytes{server=~\"$server\"}) * 100", "legendFormat": "{{server}}"}]},
+    {"id": 5, "type": "timeseries", "title": "Disk used %", "gridPos": {"x": 0, "y": 13, "w": 12, "h": 8},
+     "datasource": {"type": "prometheus", "uid": "haic-vm"}, "fieldConfig": {"defaults": {"unit": "percent", "max": 100, "min": 0}},
+     "targets": [{"refId": "A", "expr": "100 - node_filesystem_avail_bytes{fstype!~\"tmpfs|overlay|squashfs\", server=~\"$server\"} / node_filesystem_size_bytes{fstype!~\"tmpfs|overlay|squashfs\", server=~\"$server\"} * 100", "legendFormat": "{{server}} {{mountpoint}}"}]},
+    {"id": 6, "type": "timeseries", "title": "Load (5 min)", "gridPos": {"x": 12, "y": 13, "w": 12, "h": 8},
+     "datasource": {"type": "prometheus", "uid": "haic-vm"},
+     "targets": [{"refId": "A", "expr": "node_load5{server=~\"$server\"}", "legendFormat": "{{server}}"}]},
+    {"id": 7, "type": "timeseries", "title": "Network", "gridPos": {"x": 0, "y": 21, "w": 12, "h": 8},
+     "datasource": {"type": "prometheus", "uid": "haic-vm"}, "fieldConfig": {"defaults": {"unit": "Bps"}},
+     "targets": [{"refId": "A", "expr": "sum by (server) (rate(node_network_receive_bytes_total{device!~\"lo|docker.*|veth.*|br-.*\", server=~\"$server\"}[5m]))", "legendFormat": "{{server}} in"},
+                 {"refId": "B", "expr": "-sum by (server) (rate(node_network_transmit_bytes_total{device!~\"lo|docker.*|veth.*|br-.*\", server=~\"$server\"}[5m]))", "legendFormat": "{{server}} out"}]},
+    {"id": 8, "type": "table", "title": "Services not active", "gridPos": {"x": 12, "y": 21, "w": 12, "h": 8},
+     "datasource": {"type": "prometheus", "uid": "haic-vm"},
+     "targets": [{"refId": "A", "expr": "node_systemd_unit_state{state!=\"active\", server=~\"$server\"} == 1", "format": "table", "instant": true}],
+     "transformations": [{"id": "organize", "options": {"excludeByName": {"Time": true, "__name__": true, "job": true, "instance": true, "Value": true, "type": true}}}]}
+  ]
+}
+EOF
+}
+
+reload_vm() { systemctl kill -s HUP "$VM" 2>/dev/null || systemctl restart "$VM"; }
+
+install_grafana() {
+    command -v gpg >/dev/null || apt-get install -y -q -o DPkg::Lock::Timeout=120 -- gnupg >/dev/null
+    local tmp fpr
+    tmp=$(mktemp -d)
+    curl -fsSL --max-time 30 -o "$tmp/key.asc" https://apt.grafana.com/gpg.key || { rm -rf "$tmp"; fail "cannot download Grafana's signing key"; }
+    fpr=$(gpg --show-keys --with-colons "$tmp/key.asc" 2>/dev/null | awk -F: '/^fpr/ { print $10; exit }')
+    if [ "$fpr" != "$GF_FINGERPRINT" ]; then
+        rm -rf "$tmp"
+        fail "Grafana's signing key has fingerprint ${fpr:-none}, expected $GF_FINGERPRINT – not trusted (key rotated? update haic)"
+    fi
+    install -d -m 755 "${GF_KEYRING%/*}"
+    gpg --dearmor < "$tmp/key.asc" > "$tmp/key.gpg"
+    install -o root -g root -m 644 "$tmp/key.gpg" "$GF_KEYRING"
+    rm -rf "$tmp"
+    echo "deb [signed-by=$GF_KEYRING] https://apt.grafana.com stable main" > "$GF_LIST"
+    apt-get update -q -o Dir::Etc::sourcelist="$GF_LIST" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+    apt-get install -y -q -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -- grafana
+}
+
+cmd_setup() {
+    local url="" retention=90
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --url)       [ $# -ge 2 ] && [[ $2 =~ $URL_RE ]] || die "invalid --url (https://<grafana hostname>/)"; url=${2%/}/; shift 2 ;;
+            --retention) [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{1,4}$ ]] && [ "$2" -ge 1 ] || die "invalid --retention (days)"; retention=$2; shift 2 ;;
+            *) die "usage: haic-monitor setup [--url <https://grafana-hostname/>] [--retention <days>]" ;;
+        esac
+    done
+    if [ "$dry_run" = 1 ]; then
+        echo "### victoria-metrics"; render_vm_dropin "$retention"
+        echo "### grafana"; render_gf_dropin "$url"
+        echo "### datasource"; render_datasource
+        echo "### dashboard"; render_dashboard
+        return 0
+    fi
+    audit "haic-monitor setup url=${url:-none} retention=${retention}d"
+    local p missing=()
+    for p in victoria-metrics age curl; do
+        dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^ii' || missing+=("$p")
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        apt-get update -q
+        apt-get install -y -q -o DPkg::Lock::Timeout=120 -- "${missing[@]}"
+    fi
+    dpkg-query -W -f='${db:Status-Abbrev}' grafana 2>/dev/null | grep -q '^ii' || install_grafana
+    /usr/local/sbin/haic-secret pubkey >/dev/null || fail "cannot create this server's transport key (haic-secret pubkey)"
+
+    install -d -o root -g "$VMUSER" -m 750 "$TARGETS"
+    [ -f "$SCRAPE" ] || { render_scrape > "$SCRAPE"; chown root:"$VMUSER" "$SCRAPE"; chmod 640 "$SCRAPE"; }
+    install -d -m 755 "${VM_DROPIN%/*}" "${GF_DROPIN%/*}"
+    render_vm_dropin "$retention" > "$VM_DROPIN"
+
+    if [ ! -s "$GF_PASS" ]; then
+        install -o root -g grafana -m 640 /dev/null "$GF_PASS"
+        head -c 48 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | head -c 32 > "$GF_PASS"
+    fi
+    render_gf_dropin "$url" > "$GF_DROPIN"
+    install -d -m 755 "$GF_PROV/datasources" "$GF_PROV/dashboards"
+    render_datasource > "$GF_PROV/datasources/haic.yaml"
+    render_dashboard_provider > "$GF_PROV/dashboards/haic.yaml"
+    install -d -o grafana -g grafana -m 755 "$GF_DASH"
+    render_dashboard > "$GF_DASH/haic-servers.json"
+    chown root:grafana "$GF_PROV/datasources/haic.yaml" "$GF_PROV/dashboards/haic.yaml"
+    chmod 640 "$GF_PROV/datasources/haic.yaml" "$GF_PROV/dashboards/haic.yaml"
+
+    printf '%s\n' "# Managed by haic-monitor." "URL=$url" "RETENTION=$retention" > "$CONF"
+    systemctl daemon-reload
+    systemctl enable "$VM" grafana-server >/dev/null 2>&1
+    systemctl restart "$VM" grafana-server
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        curl -fs -o /dev/null --max-time 2 http://127.0.0.1:3000/api/health && break
+        sleep 2
+    done
+    systemctl is-active --quiet "$VM" || fail "VictoriaMetrics did not start: $(journalctl -u "$VM" -n 3 --no-pager -o cat | tr '\n' ' ')"
+    systemctl is-active --quiet grafana-server || fail "Grafana did not start: $(journalctl -u grafana-server -n 3 --no-pager -o cat | tr '\n' ' ')"
+    echo "monitoring ready: VictoriaMetrics on 127.0.0.1:8428 (retention ${retention} days), Grafana on 127.0.0.1:3000"
+    echo "Grafana login: admin, password in $GF_PASS (root only – never shown here)"
+    echo "next: proxy_set <grafana hostname> 127.0.0.1:3000 (HTTPS, allowlist), then monitoring_link for each server"
+}
+
+cmd_target_add() {
+    [ $# -eq 2 ] || die "usage: haic-monitor target-add <name> <address> < sealed-credentials"
+    [[ $1 =~ $NAME_RE ]] || die "invalid name: $1"
+    [[ $2 =~ $IPV4_RE ]] || die "invalid address: $2 (IPv4)"
+    [ "$dry_run" = 0 ] || die "target-add has no dry run"
+    require_setup
+    [ -s "$IDENTITY" ] || fail "no transport key – run: haic-secret pubkey"
+    local name=$1 addr=$2 plain pw cert
+    plain=$(head -c 16384 | age -d -i "$IDENTITY" 2>/dev/null) || die "cannot decrypt (not sealed for this server's key)"
+    pw=$(sed -n 's/^password=//p' <<<"$plain")
+    cert=$(sed -n 's/^cert=//p' <<<"$plain" | base64 -d 2>/dev/null || true)
+    unset plain
+    [[ $pw =~ ^[A-Za-z0-9]{20,64}$ ]] || die "invalid password in the sealed data"
+    printf '%s\n' "$cert" | openssl x509 -noout 2>/dev/null || die "invalid certificate in the sealed data"
+    audit "haic-monitor target-add $name $addr"
+    install -o root -g "$VMUSER" -m 640 /dev/null "$TARGETS/$name.pass"
+    printf '%s' "$pw" > "$TARGETS/$name.pass"
+    unset pw
+    printf '%s\n' "$cert" > "$TARGETS/$name.crt"
+    chown root:"$VMUSER" "$TARGETS/$name.crt"
+    chmod 644 "$TARGETS/$name.crt"
+    printf '%s\n' "$addr" > "$TARGETS/$name.target"
+    render_scrape > "$SCRAPE.new"
+    chown root:"$VMUSER" "$SCRAPE.new"
+    chmod 640 "$SCRAPE.new"
+    mv "$SCRAPE.new" "$SCRAPE"
+    reload_vm
+    echo "target $name ($addr:9100) added – scraped every 30 s"
+}
+
+cmd_target_list() {
+    [ $# -eq 0 ] || die "usage: haic-monitor target-list"
+    require_setup
+    local f n up
+    for f in "$TARGETS"/*.target; do
+        [ -e "$f" ] || continue
+        n=$(basename "$f" .target)
+        # the last scrape result VictoriaMetrics recorded: 1 = up, 0 = down
+        up=$(curl -fsG --max-time 5 http://127.0.0.1:8428/api/v1/query --data-urlencode "query=up{job=\"haic-$n\"}" 2>/dev/null \
+            | grep -o '"value":\[[^]]*\]' | grep -o '"[01]"' | tr -d '"' || true)
+        printf '%s address=%s state=%s\n' "$n" "$(cat "$f")" "$(case "$up" in 1) echo up ;; 0) echo down ;; *) echo unknown ;; esac)"
+    done
+}
+
+cmd_target_del() {
+    [ $# -eq 1 ] || die "usage: haic-monitor target-del <name>"
+    [[ $1 =~ $NAME_RE ]] || die "invalid name: $1"
+    [ "$dry_run" = 0 ] || die "target-del has no dry run"
+    require_setup
+    local name=$1
+    [ -f "$TARGETS/$name.target" ] || fail "no such target: $name"
+    audit "haic-monitor target-del $name"
+    rm -f "${TARGETS:?}/${name:?}.target" "${TARGETS:?}/${name:?}.pass" "${TARGETS:?}/${name:?}.crt"
+    render_scrape > "$SCRAPE.new"
+    chown root:"$VMUSER" "$SCRAPE.new"
+    chmod 640 "$SCRAPE.new"
+    mv "$SCRAPE.new" "$SCRAPE"
+    reload_vm
+    echo "target $name removed (its data stays until the retention ends)"
+}
+
+cmd_status() {
+    [ $# -eq 0 ] || die "usage: haic-monitor status"
+    if [ ! -s "$CONF" ]; then echo "configured=no"; return 0; fi
+    echo "configured=yes"
+    echo "url=$(conf_get URL)"
+    echo "retention_days=$(conf_get RETENTION)"
+    echo "victoria_metrics=$(systemctl is-active "$VM" 2>/dev/null || true)"
+    echo "grafana=$(systemctl is-active grafana-server 2>/dev/null || true) $(dpkg-query -W -f='${Version}' grafana 2>/dev/null || true)"
+    echo "data_size=$(du -sh /var/lib/victoria-metrics 2>/dev/null | cut -f1)"
+    echo "targets=$(ls "$TARGETS"/*.target 2>/dev/null | xargs -r -n1 basename | sed 's/\.target$//' | tr '\n' ' ')"
+}
+
+cmd_remove() {
+    [ $# -eq 0 ] || die "usage: haic-monitor remove"
+    [ "$dry_run" = 0 ] || die "remove has no dry run"
+    require_setup
+    audit "haic-monitor remove"
+    systemctl disable --now "$VM" grafana-server >/dev/null 2>&1 || true
+    rm -f "${VM_DROPIN:?}" "${GF_DROPIN:?}" "$GF_PROV/datasources/haic.yaml" "$GF_PROV/dashboards/haic.yaml"
+    rm -rf "${TARGETS:?}" "${GF_DASH:?}"
+    rm -f "${CONF:?}"
+    systemctl daemon-reload
+    echo "monitoring removed: VictoriaMetrics and Grafana stopped and disabled, haic configuration and agent credentials deleted"
+    echo "kept: data in /var/lib/victoria-metrics and /var/lib/grafana, the packages, Grafana's apt source, $GF_PASS"
+}
+
+[ $# -ge 1 ] || die "usage: haic-monitor setup|status|target-add|target-list|target-del|remove"
+action=$1
+shift
+case "$action" in
+    setup)       cmd_setup "$@" ;;
+    status)      cmd_status "$@" ;;
+    target-add)  cmd_target_add "$@" ;;
+    target-list) cmd_target_list "$@" ;;
+    target-del)  cmd_target_del "$@" ;;
+    remove)      cmd_remove "$@" ;;
+    *)           die "action not allowed: $action" ;;
+esac

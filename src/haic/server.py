@@ -27,7 +27,8 @@ site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban, account_create/delete, alerts_set/remove/test/summary,
 backup_setup/run/restore/disable, backup_server_setup, backup_link,
-backup_server_client_delete, backup_server_remove;
+backup_server_client_delete, backup_server_remove,
+monitoring_setup/link/unlink/remove;
 all others are read-only.
 """
 
@@ -979,6 +980,88 @@ async def backup_server_client_delete(server: str, user: str) -> str:
 async def backup_disable(server: str) -> str:
     """Stop the daily backup timer (configuration and credentials are kept)."""
     return _text(await _helper(server, "haic-backup", "disable"))
+
+
+def _ipv4(srv: inventory.Server, what: str) -> str:
+    addr = srv.address or srv.host
+    if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", addr):
+        raise ToolError(f"set 'address' (IPv4) for {srv.name} in the inventory ({what})")
+    return addr
+
+
+@write_tool(WRITE)
+async def monitoring_setup(server: str, url: str | None = None, retention_days: int = 90) -> str:
+    """Make a server the monitoring collector (role monitoring):
+    VictoriaMetrics (127.0.0.1:8428, retention) scrapes the agents, Grafana
+    (from Grafana's apt repository, signing key pinned; 127.0.0.1:3000)
+    shows them with a provisioned haic dashboard. url: the public Grafana
+    address (https://grafana.example.net/) – then proxy_set that hostname to
+    127.0.0.1:3000 with HTTPS and an allowlist. The Grafana admin password
+    is generated into /etc/grafana/haic-admin-password (root only) and never
+    shown – the user reads it there. Then monitoring_link for each server."""
+    args = ["setup", "--retention", str(retention_days)]
+    if url:
+        args += ["--url", url]
+    return _text(await _helper(server, "haic-monitor", *args, timeout=900))
+
+
+@write_tool(WRITE)
+async def monitoring_link(agent: str, collector: str, collector_ip: str | None = None) -> str:
+    """Monitor a server: sets up the agent there (node-exporter with TLS and
+    basic auth), opens port 9100 on it only for the collector's address
+    (collector_ip, default: the collector's inventory address – the address
+    its traffic comes from), and hands the agent's credentials to the
+    collector sealed. The collector itself is scraped over 127.0.0.1."""
+    agent_srv, coll_srv = _server(agent), _server(collector)
+    out = [_text(await _helper(agent, "haic-agent", "setup", timeout=600))]
+    if agent_srv.name == coll_srv.name:
+        address = "127.0.0.1"
+    else:
+        address = _ipv4(agent_srv, "the collector scrapes it there")
+        source = collector_ip or _ipv4(coll_srv, "the agent's firewall allows it")
+        if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", source):
+            raise ToolError(f"invalid collector_ip: {source}")
+        out.append(_text(await _helper(agent, "haic-firewall", "allow", "metrics", "from", source)))
+    pub = await _helper(collector, "haic-secret", "pubkey")
+    if not pub.ok:
+        raise _error(pub)
+    sealed = await _helper(agent, "haic-agent", "export", pub.stdout.strip())
+    if not sealed.ok:
+        raise _error(sealed)
+    out.append(_text(await _helper(collector, "haic-monitor", "target-add", agent_srv.name, address,
+                                   input=sealed.stdout.encode())))
+    return "\n".join(o.strip() for o in out if o.strip())
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def monitoring_status(server: str) -> str:
+    """Monitoring collector: VictoriaMetrics/Grafana state, retention, data
+    size, and every monitored server with its scrape state (up/down)."""
+    status = _text(await _helper(server, "haic-monitor", "status"))
+    targets = _text(await _helper(server, "haic-monitor", "target-list"))
+    return status + "\n--- monitored servers\n" + (targets or "none")
+
+
+@write_tool(DESTRUCTIVE)
+async def monitoring_unlink(agent: str, collector: str, collector_ip: str | None = None) -> str:
+    """Stop monitoring a server: remove it from the collector, remove the
+    agent there (node-exporter stopped, credentials deleted) and its
+    firewall rule. Collected data stays until the retention ends."""
+    agent_srv, coll_srv = _server(agent), _server(collector)
+    out = [_text(await _helper(collector, "haic-monitor", "target-del", agent_srv.name))]
+    out.append(_text(await _helper(agent, "haic-agent", "remove")))
+    if agent_srv.name != coll_srv.name:
+        source = collector_ip or _ipv4(coll_srv, "the agent's firewall rule")
+        out.append(_text(await _helper(agent, "haic-firewall", "remove", "metrics", "from", source)))
+    return "\n".join(o.strip() for o in out if o.strip())
+
+
+@write_tool(DESTRUCTIVE)
+async def monitoring_remove(server: str) -> str:
+    """Stop the monitoring collector: VictoriaMetrics and Grafana stopped and
+    disabled, haic configuration and agent credentials deleted. Data and
+    packages stay. Unlink the agents first (monitoring_unlink)."""
+    return _text(await _helper(server, "haic-monitor", "remove"))
 
 
 @write_tool(WRITE)

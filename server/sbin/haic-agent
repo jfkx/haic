@@ -1,0 +1,134 @@
+#!/bin/bash
+# haic-agent – monitoring agent (role monitoring-agent): node-exporter for
+# the collector (role monitoring, haic-monitor).
+#
+# Usage:
+#   haic-agent setup
+#   haic-agent status
+#   haic-agent export <age-recipient>     sealed credentials for the collector
+#   haic-agent remove
+#
+# Debian's prometheus-node-exporter listens on :9100 with TLS (a self-signed
+# certificate the collector pins – name "haic-agent") and basic auth (user
+# haic-collector, bcrypt; the password is generated here and travels only
+# sealed for the collector's transport key). The firewall opens 9100 only to
+# the collector's address (haic-firewall allow metrics from <ip>, done by
+# MCP monitoring_link). Extra collectors: systemd states of the managed
+# services, and haic-health's results (textfile haic_health.prom, written by
+# its hourly run).
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive
+
+die() { echo "haic-agent: $*" >&2; exit 2; }
+fail() { echo "haic-agent: $*" >&2; exit 1; }
+audit() { logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
+SVC=prometheus-node-exporter
+DIR=/etc/prometheus/haic-agent
+WEBCONF=$DIR/web.yml
+CERT=$DIR/agent.crt
+KEY=$DIR/agent.key
+PASS=$DIR/password
+TEXTFILE=/var/lib/prometheus/node-exporter
+DROPIN=/etc/systemd/system/$SVC.service.d/haic.conf
+UNITS_RE='(nginx|named|mariadb|php[0-9.]+-fpm|fail2ban|ssh|restic-rest-server|victoria-metrics|grafana-server|postfix|cron)\.service'
+
+configured() { [ -s "$WEBCONF" ] && [ -f "$DROPIN" ]; }
+
+render_dropin() {
+    printf '%s\n' "# Managed by haic-agent." "[Service]" "ExecStart=" \
+        "ExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=:9100 --web.config.file=$WEBCONF --collector.textfile.directory=$TEXTFILE --collector.systemd --collector.systemd.unit-include=$UNITS_RE"
+}
+
+cmd_setup() {
+    [ $# -eq 0 ] || die "usage: haic-agent setup"
+    [ "$(id -u)" -eq 0 ] || fail "must run as root"
+    local p missing=()
+    for p in prometheus-node-exporter apache2-utils age; do
+        dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^ii' || missing+=("$p")
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        apt-get update -q
+        apt-get install -y -q -o DPkg::Lock::Timeout=120 -- "${missing[@]}"
+    fi
+    audit "haic-agent setup"
+    install -d -o root -g prometheus -m 750 "$DIR"
+    install -d -o prometheus -g prometheus -m 755 "$TEXTFILE"
+    if [ ! -s "$CERT" ] || [ ! -s "$KEY" ]; then
+        local tmp
+        tmp=$(mktemp -d)
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+            -subj "/CN=haic-agent" -addext "subjectAltName=DNS:haic-agent" \
+            -keyout "$tmp/key" -out "$tmp/crt" >/dev/null 2>&1 || { rm -rf "$tmp"; fail "cannot create the TLS certificate"; }
+        install -o root -g prometheus -m 640 "$tmp/key" "$KEY"
+        install -o root -g prometheus -m 644 "$tmp/crt" "$CERT"
+        rm -rf "$tmp"
+    fi
+    if [ ! -s "$PASS" ]; then
+        install -m 600 /dev/null "$PASS"
+        head -c 48 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | head -c 40 > "$PASS"
+    fi
+    local hash
+    hash=$(htpasswd -niB haic-collector < "$PASS" | cut -d: -f2-)
+    [[ $hash == '$2'* ]] || fail "cannot hash the password"
+    local tmpw
+    tmpw=$(mktemp)
+    printf '%s\n' "# Managed by haic-agent." "tls_server_config:" "  cert_file: $CERT" "  key_file: $KEY" \
+        "basic_auth_users:" "  haic-collector: '$hash'" > "$tmpw"
+    install -o root -g prometheus -m 640 "$tmpw" "$WEBCONF"
+    rm -f "$tmpw"
+    install -d -m 755 "${DROPIN%/*}"
+    render_dropin > "$DROPIN"
+    systemctl daemon-reload
+    systemctl enable "$SVC" >/dev/null 2>&1
+    systemctl restart "$SVC"
+    sleep 1
+    systemctl is-active --quiet "$SVC" || fail "node-exporter did not start: $(journalctl -u "$SVC" -n 3 --no-pager -o cat | tr '\n' ' ')"
+    local code
+    code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:9100/metrics || true)
+    [ "$code" = 401 ] || fail "node-exporter answers $code without credentials (expected 401)"
+    echo "monitoring agent ready: node-exporter on :9100 (TLS, basic auth – 401 without credentials)"
+    echo "next: link it to the collector (MCP monitoring_link) – it opens 9100 only to the collector's address"
+}
+
+cmd_status() {
+    [ $# -eq 0 ] || die "usage: haic-agent status"
+    if ! configured; then echo "configured=no"; return 0; fi
+    echo "configured=yes"
+    echo "node_exporter=$(systemctl is-active "$SVC" 2>/dev/null || true)"
+    echo "certificate_expires=$(openssl x509 -in "$CERT" -noout -enddate 2>/dev/null | cut -d= -f2)"
+    echo "textfile_metrics=$(ls "$TEXTFILE"/*.prom 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')"
+}
+
+cmd_export() {
+    [ $# -eq 1 ] || die "usage: haic-agent export <age-recipient>"
+    [[ $1 =~ ^age1[02-9ac-hj-np-z]{58}$ ]] || die "invalid age recipient"
+    configured || fail "agent not set up – run: haic-agent setup"
+    audit "haic-agent export (sealed for $1)"
+    printf 'name=%s\npassword=%s\ncert=%s\n' "$(hostname -s | tr 'A-Z' 'a-z')" "$(cat "$PASS")" "$(base64 -w0 "$CERT")" \
+        | age -a -r "$1"
+}
+
+cmd_remove() {
+    [ $# -eq 0 ] || die "usage: haic-agent remove"
+    configured || { echo "agent not set up"; return 0; }
+    audit "haic-agent remove"
+    systemctl disable --now "$SVC" >/dev/null 2>&1 || true
+    rm -f "$DROPIN" "$TEXTFILE/haic_health.prom"
+    rm -rf "${DIR:?}"
+    systemctl daemon-reload
+    echo "monitoring agent removed (node-exporter stopped, credentials and certificate deleted; the package stays)"
+    echo "remove the firewall rule too: haic-firewall remove metrics from <collector address>"
+}
+
+[ $# -ge 1 ] || die "usage: haic-agent setup|status|export|remove"
+action=$1
+shift
+case "$action" in
+    setup)  cmd_setup "$@" ;;
+    status) cmd_status "$@" ;;
+    export) cmd_export "$@" ;;
+    remove) cmd_remove "$@" ;;
+    *)      die "action not allowed: $action" ;;
+esac

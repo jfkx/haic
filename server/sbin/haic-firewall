@@ -5,7 +5,9 @@
 #        haic-firewall allow  <service> [from <address/prefix>]
 #        haic-firewall remove <service> [from <address/prefix>]
 #
-# Services: http (80/tcp), https (443/tcp), dns (53/tcp + 53/udp)
+# Services: http (80/tcp), https (443/tcp), dns (53/tcp + 53/udp),
+#           metrics (9100/tcp, node-exporter – only with "from <address>":
+#           the monitoring collector, never the whole internet)
 #
 # The helper changes only its own rules, tagged with the comment
 # "haic:<service>:<source>". It never touches SSH or the default policy and
@@ -19,7 +21,7 @@ fail() { echo "haic-firewall: $*" >&2; exit 1; }
 # Server-side audit trail: every write action goes to the journal (tag haic).
 audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
 
-usage="usage: haic-firewall status | allow|remove <http|https|dns> [from <addr/prefix>]"
+usage="usage: haic-firewall status | allow|remove <http|https|dns|metrics> [from <addr/prefix>]"
 [ $# -ge 1 ] || die "$usage"
 action=$1
 
@@ -48,6 +50,11 @@ case "$service" in
     http)  rules=(80/tcp) ;;
     https) rules=(443/tcp) ;;
     dns)   rules=(53/tcp 53/udp) ;;
+    metrics)
+        rules=(9100/tcp)
+        [ "$src" != any ] || die "metrics only from a given address (the collector): allow metrics from <address>"
+        [[ $src != */* ]] || [[ $src =~ /32$|/128$ ]] || die "metrics only from a single address, not a network: $src"
+        ;;
     *) die "service not allowed: $service" ;;
 esac
 
