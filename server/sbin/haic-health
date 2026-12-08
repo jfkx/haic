@@ -302,9 +302,11 @@ if [ -s /etc/haic/backup-server.conf ]; then
         if [ "$pct" -gt 95 ]; then lvl=crit; elif [ "$pct" -gt 90 ]; then lvl=warn; else lvl=ok; fi
         out "$lvl" backup-disk "$bdir ${pct}% used ($(df -h --output=avail "$bdir" | tail -n 1 | tr -d ' ') free)"
     fi
-    for u in $(cut -d: -f1 /etc/restic-rest-server/users.htpasswd 2>/dev/null); do
-        newest=$(find "$bdir/$u/haic/snapshots" -type f -printf '%T@
-' 2>/dev/null | sort -n | tail -n 1)
+    # logins only – Debian's htpasswd file starts with a comment header
+    for u in $(grep -v '^[[:space:]]*#' /etc/restic-rest-server/users.htpasswd 2>/dev/null \
+            | sed -n 's/^\([a-z0-9][a-z0-9_-]\{0,31\}\):.*/\1/p' || true); do
+        # || true: under set -e + pipefail a failing find would end all checks
+        newest=$(find "$bdir/$u/haic/snapshots" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1 || true)
         if [ -z "$newest" ]; then
             out warn "backup-client:$u" "no snapshot yet"
             continue
