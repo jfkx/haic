@@ -2,7 +2,9 @@
 # haic-cert – Let's Encrypt certificates via certbot and DNS-01 (RFC2136).
 #
 # Usage:
-#   haic-cert setup <email>
+#   haic-cert setup <email> [<primary-ip>]
+#   haic-cert key-import                (sealed haic-acme key on stdin, from haic-dns acme-key-export)
+#   haic-cert status
 #   haic-cert list
 #   haic-cert issue <cert-name> <staging|production> <domain>...
 #   haic-cert renew-test [<cert-name>]
@@ -21,6 +23,14 @@
 # practice: renewal dry run of a staging + production pair). Test on staging,
 # delete the staging certificate, then issue for production.
 #
+# Remote primary: certificates are needed where nginx runs; the zones may
+# live on another server (dns-primary). There, haic-dns acme-key-export
+# seals the haic-acme key for this server's transport key (haic-secret),
+# key-import here stores it (root, 0600), and setup <email> <primary-ip>
+# points certbot's RFC 2136 updates at the primary over the network. issue
+# then checks the zones on the primary (authoritative SOA) instead of
+# locally. The key can only write TXT _acme-challenge.<zone> there.
+#
 # The TSIG secret is copied from /etc/bind/keys/haic-acme.key into the certbot
 # credentials file (root, 0600) and never printed. Renewal runs from certbot's
 # systemd timer on the server; a deploy hook reloads nginx.
@@ -34,6 +44,10 @@ fail() { echo "haic-cert: $*" >&2; exit 1; }
 audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
 
 ACME_KEY=/etc/bind/keys/haic-acme.key
+REMOTE_KEY=/etc/haic/acme/haic-acme.key
+IDENTITY=/etc/haic/transport/identity
+IPV4_RE='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
+KEY_FILE_RE='^key "haic-acme" \{ ?algorithm hmac-sha256; ?secret "[A-Za-z0-9+/=]{40,100}"; ?\};$'
 ZONES_DIR=/etc/bind/haic/zones.d
 CONF_DIR=/etc/letsencrypt/haic
 CREDENTIALS=$CONF_DIR/rfc2136.ini
@@ -63,22 +77,59 @@ need_certbot() {
     command -v certbot >/dev/null || fail "certbot not installed (certbot, python3-certbot-dns-rfc2136)"
 }
 
+cert_primary() { sed -n 's/^primary=//p' "$SETTINGS" 2>/dev/null || true; }
+
 require_setup() {
     [ -f "$CREDENTIALS" ] && [ -f "$SETTINGS" ] || fail "certificates not set up yet – run: haic-cert setup <email>"
 }
 
+cmd_key_import() {
+    [ $# -eq 0 ] || die "usage: haic-cert key-import < sealed-key"
+    [ "$dry_run" = 0 ] || die "key-import has no dry run"
+    [ -s "$IDENTITY" ] || fail "no transport key – run: haic-secret pubkey"
+    command -v age >/dev/null || fail "age not installed – run: haic-secret pubkey"
+    local plain
+    plain=$(head -c 4096 | age -d -i "$IDENTITY" 2>/dev/null) || die "cannot decrypt (not sealed for this server's key)"
+    plain=$(tr -s ' \t\n' ' ' <<<"$plain" | sed 's/^ //; s/ $//')
+    [[ $plain =~ $KEY_FILE_RE ]] || die "the sealed data is not a haic-acme TSIG key"
+    install -d -m 700 "${REMOTE_KEY%/*}"
+    install -m 600 /dev/null "$REMOTE_KEY"
+    printf '%s\n' "$plain" > "$REMOTE_KEY"
+    unset plain
+    audit "haic-cert key-import"
+    echo "haic-acme key of the dns-primary stored – next: haic-cert setup <email> <primary-ip>"
+}
+
+cmd_status() {
+    [ $# -eq 0 ] || die "usage: haic-cert status"
+    if [ ! -f "$SETTINGS" ]; then echo "configured=no"; return 0; fi
+    local p
+    p=$(cert_primary)
+    echo "configured=yes"
+    echo "email=$(sed -n 's/^email=//p' "$SETTINGS")"
+    echo "primary=${p:-local (127.0.0.1)}"
+    echo "renewal_timer=$(systemctl is-active certbot.timer 2>/dev/null || true)"
+}
+
 cmd_setup() {
-    [ $# -eq 1 ] || die "usage: haic-cert setup <email>"
-    local email
+    [ $# -ge 1 ] && [ $# -le 2 ] || die "usage: haic-cert setup <email> [<primary-ip>]"
+    local email primary=${2:-} server=127.0.0.1 keyfile=$ACME_KEY
     email=$(lower "$1")
     [[ ${#email} -le 254 && $email =~ $EMAIL_RE ]] || die "invalid email: $1"
+    [ -z "$primary" ] || [[ $primary =~ $IPV4_RE ]] || die "invalid primary address: $primary (IPv4)"
     [ "$dry_run" = 0 ] || die "setup has no dry run"
     need_certbot
-    [ -f "$ACME_KEY" ] || fail "missing $ACME_KEY – run haic-dns setup on this server first"
+    if [ -n "$primary" ]; then
+        server=$primary
+        keyfile=$REMOTE_KEY
+        [ -f "$keyfile" ] || fail "no key of the dns-primary – run haic-cert key-import first (MCP: cert_link)"
+    else
+        [ -f "$keyfile" ] || fail "missing $ACME_KEY – run haic-dns setup on this server first, or give the primary's address"
+    fi
 
     local secret
-    secret=$(sed -n 's/^[[:space:]]*secret[[:space:]]*"\([^"]*\)";.*/\1/p' "$ACME_KEY")
-    [ -n "$secret" ] || fail "cannot read the secret from $ACME_KEY"
+    secret=$(sed -n 's/.*secret[[:space:]]*"\([^"]*\)";.*/\1/p' "$keyfile")
+    [ -n "$secret" ] || fail "cannot read the secret from $keyfile"
 
     install -d -m 700 "$CONF_DIR"
     local tmp
@@ -86,13 +137,13 @@ cmd_setup() {
     chmod 600 "$tmp"
     printf '%s\n' \
         "# Managed by haic-cert – do not edit by hand." \
-        "dns_rfc2136_server = 127.0.0.1" \
+        "dns_rfc2136_server = $server" \
         "dns_rfc2136_port = 53" \
         "dns_rfc2136_name = haic-acme" \
         "dns_rfc2136_secret = $secret" \
         "dns_rfc2136_algorithm = HMAC-SHA256" > "$tmp"
     install -o root -g root -m 600 "$tmp" "$CREDENTIALS"
-    printf 'email=%s\n' "$email" > "$tmp"
+    printf 'email=%s\nprimary=%s\n' "$email" "$primary" > "$tmp"
     install -o root -g root -m 600 "$tmp" "$SETTINGS"
     rm -f "$tmp"
 
@@ -106,7 +157,7 @@ cmd_setup() {
     chmod 755 "$HOOK"
 
     systemctl enable --now certbot.timer >/dev/null 2>&1 || true
-    echo "certbot credentials for haic-acme installed, contact email $email"
+    echo "certbot credentials for haic-acme installed (updates to $server), contact email $email"
     echo "renewal timer: $(systemctl is-enabled certbot.timer 2>/dev/null || echo unknown)/$(systemctl is-active certbot.timer 2>/dev/null || echo unknown)"
 }
 
@@ -156,9 +207,15 @@ cmd_issue() {
 
     need_certbot
     require_setup
+    local primary
+    primary=$(cert_primary)
     for zone in "${zones[@]}"; do
-        [ -f "$ZONES_DIR/$zone.conf" ] \
-            || fail "zone $zone is not managed by haic-dns on this server (only <zone> and *.<zone> can be validated)"
+        if [ -z "$primary" ]; then
+            [ -f "$ZONES_DIR/$zone.conf" ] \
+                || fail "zone $zone is not managed by haic-dns on this server (only <zone> and *.<zone> can be validated)"
+        elif ! dig +norec +time=3 +tries=2 @"$primary" "$zone" SOA | grep -q 'flags:.* aa'; then
+            fail "zone $zone is not served by the dns-primary $primary (only <zone> and *.<zone> of its zones can be validated)"
+        fi
     done
     # Names already covered by another certificate (lineage) are refused.
     local conf other n
@@ -236,12 +293,14 @@ cmd_show() {
     echo "issuer=$issuer"
 }
 
-[ $# -ge 1 ] || die "usage: haic-cert setup|list|issue|renew-test|delete|show ..."
+[ $# -ge 1 ] || die "usage: haic-cert setup|key-import|status|list|issue|renew-test|delete|show ..."
 action=$1
 shift
 case "$action" in setup|issue|delete) audit "haic-cert $action $*" ;; esac
 case "$action" in
     setup)      cmd_setup "$@" ;;
+    key-import) cmd_key_import "$@" ;;
+    status)     cmd_status "$@" ;;
     list)       cmd_list "$@" ;;
     issue)      cmd_issue "$@" ;;
     renew-test) cmd_renew_test "$@" ;;

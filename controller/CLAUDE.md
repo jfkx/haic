@@ -181,12 +181,21 @@ otherwise go unread in /var/mail/root.
 - Keys are in /var/lib/bind/haic/keys and copied to
   /var/backups/haic/dns/keys – never print or move them.
 
-## Certificates (role acme, same server as dns-primary)
+## Certificates (role acme, on the web server)
 
-1. `cert_setup` once (after `dns_setup`): certbot credentials for the
-   haic-acme key, contact email, nginx reload hook, renewal timer.
-2. `cert_issue` – only `<zone>` and `*.<zone>` of zones managed by haic-dns on
-   that server (other names cannot be validated); hosts like www are covered
+Certificates are issued where nginx runs (the server with web + acme). The
+zones live on the dns-primary – the same server or another one.
+
+1. `cert_setup` once: certbot credentials for the haic-acme key, contact
+   email, nginx reload hook, renewal timer.
+   - On the dns-primary itself: after `dns_setup`, without `dns_primary`.
+   - On another server: first `cert_link <acme-server> <dns-primary>` (the
+     primary's haic-acme key travels sealed – it may only write TXT
+     `_acme-challenge`), then `cert_setup … dns_primary=<primary>`; certbot
+     sends its updates to the primary's inventory `address`. `cert_status`
+     shows where they go.
+2. `cert_issue` – only `<zone>` and `*.<zone>` of zones on the dns-primary
+   (other names cannot be validated); hosts like www are covered
    by the wildcard. Test with `staging=True` first, delete the staging
    certificate (`cert_delete`), then issue for production – one certificate
    per set of names (two would race on the same `_acme-challenge` record).

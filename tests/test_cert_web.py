@@ -69,6 +69,11 @@ def test_cert_issue_production_has_no_test_cert():
         ("renew-test", "../x"),
         ("revoke", "x"),
         (),
+        ("setup", "a@example.cz", "not-an-ip"),
+        ("setup", "a@example.cz", "300.1.1.1"),
+        ("setup", "a@example.cz", "192.0.2.1", "x"),
+        ("key-import", "x"),
+        ("status", "x"),
     ],
 )
 def test_cert_rejects(args):

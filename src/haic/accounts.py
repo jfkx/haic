@@ -92,17 +92,16 @@ def _resolve_ipv4(host: str) -> str:
 
 
 def resolve(inv: Inventory, domain: str, *, php: str, database: bool, server: str | None = None) -> Topology:
-    """Which servers serve the account. Today the web, php and db roles of an
-    account must be on one server (credentials and pools are local) and the
-    certificate is issued on the dns-primary (it holds the ACME key)."""
+    """Which servers serve the account. The web, php and db roles of an
+    account are on one server (credentials and pools are local); the
+    certificate is issued there too (nginx needs it locally) – the web
+    server has the acme role, and if it is not the dns-primary its certbot
+    sends the ACME updates to the primary (cert_link + cert_setup)."""
     domain = norm_domain(domain)
     primaries = inv.with_role("dns-primary")
     if len(primaries) != 1:
         raise AccountError(f"need exactly one dns-primary server, found {len(primaries)}")
     dns = primaries[0]
-    if not dns.has_role("acme"):
-        raise AccountError(f"dns-primary {dns.name} must also have the acme role (it holds the ACME key)")
-
     if server:
         web = inv.get(server)
         if not web.has_role("web"):
@@ -116,9 +115,11 @@ def resolve(inv: Inventory, domain: str, *, php: str, database: bool, server: st
         raise AccountError(f"web server {web.name} has no php role")
     if database and not web.has_role("db"):
         raise AccountError(f"web server {web.name} has no db role – the database must be on the site's server")
-    if web.name != dns.name:
-        raise AccountError("the certificate is issued on the dns-primary and must be installed by the web server "
-                           "– web and dns-primary on different servers are not supported yet")
+    if not web.has_role("acme"):
+        raise AccountError(f"web server {web.name} has no acme role – certificates are issued where nginx runs"
+                           + ("" if web.name == dns.name else
+                              f" (on a server other than the dns-primary: cert_link {web.name} {dns.name}, "
+                              f"then cert_setup with dns_primary={dns.name})"))
 
     ns = inv.dns.nameservers
     if not ns or not inv.dns.contact:
@@ -275,7 +276,7 @@ async def create(call: Call, topo: Topology, *, php: str = "8.4", database: str 
                       f"account_create again for the certificate and HTTPS")
 
         # 5. certificate
-        cert_info = await _cert(r, dns, d)
+        cert_info = await _cert(r, web, d)
         cert_ok = _cert_ok(cert_info, d, staging)
         if cert_ok:
             r.add("certificate", "skipped", f"{d} valid until {cert_info.get('not_after')}")
@@ -283,7 +284,7 @@ async def create(call: Call, topo: Topology, *, php: str = "8.4", database: str 
             r.add("certificate", "skipped", "waiting for delegation")
         else:
             try:
-                await r.write(dns, "haic-cert", "issue", d, "staging" if staging else "production",
+                await r.write(web, "haic-cert", "issue", d, "staging" if staging else "production",
                               d, f"*.{d}", timeout=300)
                 cert_ok = True          # issued (or, in a plan, would be)
                 r.did("certificate", f"{'staging' if staging else 'production'} certificate {d} + *.{d}")
@@ -348,7 +349,7 @@ async def status(call: Call, topo: Topology) -> dict:
         out["delegation"] = _kv(await r.read(dns, "haic-dns", "zone-delegation", d))
         sec = [l.split() for l in (await r.read(dns, "haic-dns", "secondary-status", timeout=120)).splitlines()]
         out["secondaries"] = {l[0]: l[-1] for l in sec if l[1:2] == [d]}
-    out["certificate"] = await _cert(r, dns, d)
+    out["certificate"] = await _cert(r, web, d)
     out["site"] = await _site_line(r, web, d)
     out["databases"] = [l.split()[0] for l in (await r.read(web, "haic-db", "list")).splitlines()
                         if l.split()[1:2] == [d]]
@@ -373,8 +374,8 @@ async def delete(call: Call, topo: Topology, *, keep_zone: bool = False) -> list
             if parts[1:2] == [d]:
                 out = await r.write(web, "haic-db", "del", parts[0], timeout=900)
                 r.did("database", out.strip().splitlines()[-1] if out.strip() else parts[0])
-        if (await _cert(r, dns, d)).get("exists") == "yes":
-            await r.write(dns, "haic-cert", "delete", d)
+        if (await _cert(r, web, d)).get("exists") == "yes":
+            await r.write(web, "haic-cert", "delete", d)
             r.did("certificate", f"certificate {d} deleted")
         else:
             r.add("certificate", "skipped", "no certificate")

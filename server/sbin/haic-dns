@@ -9,6 +9,7 @@
 #   haic-dns zone-dnssec <zone> on|off
 #   haic-dns zone-dnssec-status <zone>
 #   haic-dns dnssec-sync                timer: tell bind whether the parent has the DS
+#   haic-dns acme-key-export <age-recipient>   the haic-acme key, sealed for a remote acme server
 #   haic-dns zone-del <zone>
 #   haic-dns record-add <zone> <name> <type> <ttl> <value>...
 #   haic-dns record-del <zone> <name> <type> [<value>...]
@@ -792,6 +793,19 @@ cmd_dnssec_sync() {
     done
 }
 
+# The haic-acme key (it may only write TXT _acme-challenge.<zone>), sealed
+# for the transport key of a remote acme server (haic-cert key-import there).
+cmd_acme_key_export() {
+    [ $# -eq 1 ] || die "usage: haic-dns acme-key-export <age-recipient>"
+    [[ $1 =~ ^age1[02-9ac-hj-np-z]{58}$ ]] || die "invalid age recipient"
+    [ "$dry_run" = 0 ] || die "acme-key-export has no dry run"
+    require_setup
+    [ -f "$KEYDIR/haic-acme.key" ] || fail "no haic-acme key – run: haic-dns setup"
+    command -v age >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o DPkg::Lock::Timeout=120 -- age >/dev/null \
+        || fail "cannot install age"
+    age -a -r "$1" < "$KEYDIR/haic-acme.key"
+}
+
 cmd_record() { # add|del <zone> <name> <type> ...
     local op=$1
     shift
@@ -948,7 +962,7 @@ cmd_zone_delegation() {
 [ $# -ge 1 ] || die "usage: haic-dns setup|zone-list|zone-show|zone-add|zone-del|zone-dnssec|zone-dnssec-status|dnssec-sync|record-add|record-del|secondary-list|secondary-add|secondary-del|secondary-status|zone-delegation ..."
 action=$1
 shift
-case "$action" in setup|zone-add|zone-del|zone-dnssec|record-add|record-del|secondary-add|secondary-del) audit "haic-dns $action $*" ;; esac
+case "$action" in setup|zone-add|zone-del|zone-dnssec|acme-key-export|record-add|record-del|secondary-add|secondary-del) audit "haic-dns $action $*" ;; esac
 case "$action" in
     setup)      cmd_setup "$@" ;;
     zone-list)  cmd_zone_list "$@" ;;
@@ -958,6 +972,7 @@ case "$action" in
     zone-dnssec)        cmd_zone_dnssec "$@" ;;
     zone-dnssec-status) cmd_zone_dnssec_status "$@" ;;
     dnssec-sync)        cmd_dnssec_sync "$@" ;;
+    acme-key-export)    cmd_acme_key_export "$@" ;;
     record-add) cmd_record add "$@" ;;
     record-del) cmd_record del "$@" ;;
     secondary-list)   cmd_secondary_list "$@" ;;

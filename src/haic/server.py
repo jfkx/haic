@@ -9,6 +9,7 @@ the arguments on.
 from __future__ import annotations
 
 import asyncio
+import re
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -21,7 +22,7 @@ Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on De
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, auto_updates_set, firewall_*, dns_setup, dns_zone_add/delete,
-dns_zone_dnssec, dns_record_add/delete, dns_secondary_add/delete, cert_setup/issue/delete, web_setup,
+dns_zone_dnssec, dns_record_add/delete, dns_secondary_add/delete, cert_setup/link/issue/delete, web_setup,
 site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban, account_create/delete, alerts_set/remove/test/summary,
@@ -351,12 +352,47 @@ async def dns_record_delete(
 
 
 @write_tool(WRITE)
-async def cert_setup(server: str, email: str) -> str:
-    """One-time setup of certbot on an acme server (must also be the
-    dns-primary): credentials for the haic-acme TSIG key (never printed),
-    contact email for Let's Encrypt, deploy hook that reloads nginx, renewal
-    timer. Requires dns_setup first."""
-    return _text(await _helper(server, "haic-cert", "setup", email))
+async def cert_setup(server: str, email: str, dns_primary: str | None = None) -> str:
+    """One-time setup of certbot on an acme server: credentials for the
+    haic-acme TSIG key (never printed), contact email for Let's Encrypt,
+    deploy hook that reloads nginx, renewal timer. Certificates belong where
+    nginx runs. On the dns-primary itself: no dns_primary (requires
+    dns_setup). On another server: dns_primary = the inventory name of the
+    dns-primary – run cert_link first; certbot then sends its updates to the
+    primary's address over the network."""
+    args = ["setup", email]
+    if dns_primary:
+        primary = _server(dns_primary)
+        if not primary.has_role("dns-primary"):
+            raise ToolError(f"{dns_primary} has no dns-primary role")
+        addr = primary.address or primary.host
+        if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", addr):
+            raise ToolError(f"set 'address' (IPv4) for {dns_primary} in the inventory – certbot needs an IP")
+        args.append(addr)
+    return _text(await _helper(server, "haic-cert", *args))
+
+
+@write_tool(WRITE)
+async def cert_link(acme_server: str, dns_primary: str) -> str:
+    """Let an acme server that is not the dns-primary validate certificates
+    for the primary's zones: the primary's haic-acme TSIG key (it may only
+    write TXT _acme-challenge.<zone>) is sealed for the acme server's
+    transport key and handed over without being shown. Then cert_setup with
+    dns_primary."""
+    pub = await _helper(acme_server, "haic-secret", "pubkey")
+    if not pub.ok:
+        raise _error(pub)
+    sealed = await _helper(dns_primary, "haic-dns", "acme-key-export", pub.stdout.strip())
+    if not sealed.ok:
+        raise _error(sealed)
+    return _text(await _helper(acme_server, "haic-cert", "key-import", input=sealed.stdout.encode()))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def cert_status(server: str) -> str:
+    """certbot setup of a server: contact email, where ACME updates go (local
+    bind or the remote dns-primary's address), renewal timer."""
+    return _text(await _helper(server, "haic-cert", "status"))
 
 
 @mcp.tool(annotations=READ_ONLY)
