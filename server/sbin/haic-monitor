@@ -182,7 +182,9 @@ apply_admin_password() {
     # database below /usr/share/grafana.
     [ -x /usr/sbin/grafana ] || fail "/usr/sbin/grafana not found"
     local err
-    if ! err=$(setpriv --reuid=grafana --regid=grafana --init-groups env HOME=/usr/share/grafana \
+    # working directory as for the service: Grafana panics when it cannot
+    # read the current directory (sudo keeps the caller's, e.g. /home/haic)
+    if ! err=$(cd /usr/share/grafana && setpriv --reuid=grafana --regid=grafana --init-groups env HOME=/usr/share/grafana \
             /usr/sbin/grafana cli admin reset-admin-password --password-from-stdin < "$GF_PASS" 2>&1 >/dev/null); then
         fail "cannot set Grafana's admin password: $(grep -v -i password <<<"$err" | tail -n 3 | tr '\n' ' ')"
     fi
