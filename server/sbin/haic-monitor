@@ -177,12 +177,15 @@ gen_password() { # 32 characters without l I 1 0 O o
 # Set Grafana's admin password from the file – Grafana itself applies the
 # configured password only when it creates its database.
 apply_admin_password() {
-    local cli=/usr/share/grafana/bin/grafana
-    [ -x "$cli" ] || cli=$(command -v grafana) || fail "grafana command not found"
-    setpriv --reuid=grafana --regid=grafana --init-groups \
-        "$cli" cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini \
-        admin reset-admin-password --password-from-stdin < "$GF_PASS" >/dev/null 2>&1 \
-        || fail "cannot set Grafana's admin password"
+    # /usr/sbin/grafana passes the same paths as for the server (data in
+    # /var/lib/grafana, logs, plugins); the bare binary would look for the
+    # database below /usr/share/grafana.
+    [ -x /usr/sbin/grafana ] || fail "/usr/sbin/grafana not found"
+    local err
+    if ! err=$(setpriv --reuid=grafana --regid=grafana --init-groups env HOME=/usr/share/grafana \
+            /usr/sbin/grafana cli admin reset-admin-password --password-from-stdin < "$GF_PASS" 2>&1 >/dev/null); then
+        fail "cannot set Grafana's admin password: $(grep -v -i password <<<"$err" | tail -n 3 | tr '\n' ' ')"
+    fi
     local code
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -K - <<<"user = \"admin:$(cat "$GF_PASS")\"" \
         http://127.0.0.1:3000/api/user || true)
