@@ -9,6 +9,8 @@
 #   haic-monitor target-list
 #   haic-monitor target-del <name>
 #   haic-monitor admin-reset [--new]               (Grafana admin password from the file)
+#   haic-monitor logs-setup --url <https://logs-hostname/> [--retention <days>]
+#   haic-monitor logs-export <age-recipient>       sealed ingest URL for an agent
 #   haic-monitor remove
 #
 # VictoriaMetrics (Debian package) listens on 127.0.0.1:8428 and scrapes
@@ -24,7 +26,17 @@
 # such as l/I/1/0/O) and never shown; setup and admin-reset set it in
 # Grafana's database explicitly (Grafana applies the configured password only
 # when it creates the database). admin-reset --new generates a new one.
-# remove stops both and deletes the haic configuration; data and packages stay.
+# Logs: VictoriaLogs (not packaged in Debian – the official release, version
+# and SHA-256 of archive and binary pinned below) runs as its own user under a
+# hardened unit on 127.0.0.1:9428, with basic auth on every endpoint (the
+# credentials in a root-only environment file, never on the command line).
+# Agents push their journal with systemd-journal-upload through a proxy site
+# (--url, e.g. https://logs.example.net/ -> 127.0.0.1:9428, allowlist of the
+# agents); logs-export seals the ingest URL with the credentials for an
+# agent's transport key. Grafana gets the signed VictoriaLogs plugin and a
+# provisioned data source.
+# remove stops everything and deletes the haic configuration; data and
+# packages stay.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
@@ -47,6 +59,16 @@ GF_KEYRING=/etc/apt/keyrings/grafana.gpg
 GF_LIST=/etc/apt/sources.list.d/haic-grafana.list
 GF_FINGERPRINT=B53AE77BADB630A683046005963FA27710458545
 IDENTITY=/etc/haic/transport/identity
+VL_VERSION=v1.54.0
+VL_ARCHIVE_SHA256=739e78c82294520b6079bc8a6ae32a1f9fb95a543092929a53a2fe9ab7383016
+VL_BINARY_SHA256=46aaf57c79c30c81dd047f150fcedff065f182369fb9e65a0de4032f91d40005
+VL_URL=https://github.com/VictoriaMetrics/VictoriaLogs/releases/download/$VL_VERSION/victoria-logs-linux-amd64-$VL_VERSION.tar.gz
+VL_DIR=/opt/haic/victoria-logs
+VL_BIN=$VL_DIR/$VL_VERSION/victoria-logs-prod
+VL_ENV=/etc/victoria-logs/haic.env
+VL_UNIT=/etc/systemd/system/victoria-logs.service
+VL_USER=_victoria-logs
+GF_LOGS_PLUGIN=victoriametrics-logs-datasource
 NAME_RE='^[a-z0-9][a-z0-9-]{0,31}$'
 IPV4_RE='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
 URL_RE='^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?/?$'
@@ -208,6 +230,142 @@ cmd_admin_reset() {
     echo "Grafana admin password set from $GF_PASS (root only – never shown here); login works"
 }
 
+render_vl_unit() { # <retention days>
+    cat <<EOF
+# Managed by haic-monitor – VictoriaLogs $VL_VERSION (official release, SHA-256 pinned).
+[Unit]
+Description=VictoriaLogs (haic)
+After=network.target
+
+[Service]
+User=$VL_USER
+Group=$VL_USER
+# httpAuth_username / httpAuth_password (root-only file, not on the command line)
+EnvironmentFile=$VL_ENV
+ExecStart=$VL_BIN -envflag.enable -storageDataPath=/var/lib/victoria-logs -httpListenAddr=127.0.0.1:9428 -retentionPeriod=${1}d
+StateDirectory=victoria-logs
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+render_logs_datasource() { # <password>
+    cat <<EOF
+# Managed by haic-monitor.
+apiVersion: 1
+datasources:
+  - name: VictoriaLogs
+    uid: haic-vl
+    type: $GF_LOGS_PLUGIN
+    access: proxy
+    url: http://127.0.0.1:9428
+    basicAuth: true
+    basicAuthUser: haic-logs
+    secureJsonData:
+      basicAuthPassword: $1
+    editable: false
+EOF
+}
+
+env_get() { [ -f "$VL_ENV" ] && sed -n "s/^$1=//p" "$VL_ENV" || true; }
+
+install_victoria_logs() {
+    [ "$(sha256sum "$VL_BIN" 2>/dev/null | cut -d' ' -f1)" = "$VL_BINARY_SHA256" ] && return 0
+    local tmp
+    tmp=$(mktemp -d)
+    curl -fsSL --max-time 300 -o "$tmp/vl.tar.gz" "$VL_URL" || { rm -rf "$tmp"; fail "cannot download VictoriaLogs $VL_VERSION"; }
+    if [ "$(sha256sum "$tmp/vl.tar.gz" | cut -d' ' -f1)" != "$VL_ARCHIVE_SHA256" ]; then
+        rm -rf "$tmp"
+        fail "VictoriaLogs archive has an unexpected SHA-256 – not installed"
+    fi
+    tar -xzf "$tmp/vl.tar.gz" -C "$tmp" victoria-logs-prod || { rm -rf "$tmp"; fail "cannot unpack VictoriaLogs"; }
+    if [ "$(sha256sum "$tmp/victoria-logs-prod" | cut -d' ' -f1)" != "$VL_BINARY_SHA256" ]; then
+        rm -rf "$tmp"
+        fail "VictoriaLogs binary has an unexpected SHA-256 – not installed"
+    fi
+    install -d -m 755 "$VL_DIR" "$VL_DIR/$VL_VERSION"
+    install -o root -g root -m 755 "$tmp/victoria-logs-prod" "$VL_BIN"
+    rm -rf "$tmp"
+}
+
+grafana_cli() { # as the grafana user, in Grafana's directory, with the server's paths
+    (cd /usr/share/grafana && setpriv --reuid=grafana --regid=grafana --init-groups env HOME=/usr/share/grafana \
+        /usr/sbin/grafana cli "$@")
+}
+
+cmd_logs_setup() {
+    local url="" retention=30
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --url)       [ $# -ge 2 ] && [[ $2 =~ $URL_RE ]] || die "invalid --url (https://<logs hostname>/)"; url=${2%/}/; shift 2 ;;
+            --retention) [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{1,4}$ ]] && [ "$2" -ge 1 ] || die "invalid --retention (days)"; retention=$2; shift 2 ;;
+            *) die "usage: haic-monitor logs-setup --url <https://logs-hostname/> [--retention <days>]" ;;
+        esac
+    done
+    [ -n "$url" ] || die "logs-setup needs --url (the address the agents send to)"
+    if [ "$dry_run" = 1 ]; then
+        echo "### victoria-logs.service"; render_vl_unit "$retention"
+        echo "### datasource"; render_logs_datasource "<password>"
+        return 0
+    fi
+    require_setup
+    audit "haic-monitor logs-setup url=$url retention=${retention}d"
+    install_victoria_logs
+    id "$VL_USER" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$VL_USER"
+    install -d -m 750 "${VL_ENV%/*}"
+    if [ -z "$(env_get httpAuth_password)" ]; then
+        install -m 600 /dev/null "$VL_ENV"
+        printf '%s\n' "# Managed by haic-monitor – ingest/query credentials of VictoriaLogs, never print." \
+            "httpAuth_username=haic-logs" "httpAuth_password=$(gen_password)" > "$VL_ENV"
+    fi
+    render_vl_unit "$retention" > "$VL_UNIT"
+    if [ ! -d "/var/lib/grafana/plugins/$GF_LOGS_PLUGIN" ]; then
+        grafana_cli plugins install "$GF_LOGS_PLUGIN" >/dev/null 2>&1 || fail "cannot install the Grafana plugin $GF_LOGS_PLUGIN"
+    fi
+    install -o root -g grafana -m 640 /dev/null "$GF_PROV/datasources/haic-logs.yaml"
+    render_logs_datasource "$(env_get httpAuth_password)" > "$GF_PROV/datasources/haic-logs.yaml"
+    sed -i '/^LOGS_/d' "$CONF"
+    printf '%s\n' "LOGS_URL=$url" "LOGS_RETENTION=$retention" >> "$CONF"
+    systemctl daemon-reload
+    systemctl enable victoria-logs >/dev/null 2>&1
+    systemctl restart victoria-logs grafana-server
+    sleep 3
+    systemctl is-active --quiet victoria-logs || fail "VictoriaLogs did not start: $(journalctl -u victoria-logs -n 3 --no-pager -o cat | tr '\n' ' ')"
+    local code
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:9428/select/logsql/query?query=_time:1m || true)
+    [ "$code" = 401 ] || fail "VictoriaLogs answers $code without credentials (expected 401)"
+    echo "logs ready: VictoriaLogs $VL_VERSION on 127.0.0.1:9428 (retention $retention days, password required), Grafana data source VictoriaLogs"
+    echo "next: proxy_set ${url#https://} → 127.0.0.1:9428 (allowlist: the agents' addresses), then logs_link for each server"
+}
+
+cmd_logs_export() {
+    [ $# -eq 1 ] || die "usage: haic-monitor logs-export <age-recipient>"
+    [[ $1 =~ ^age1[02-9ac-hj-np-z]{58}$ ]] || die "invalid age recipient"
+    [ "$dry_run" = 0 ] || die "logs-export has no dry run"
+    require_setup
+    local url
+    url=$(conf_get LOGS_URL)
+    [ -n "$url" ] && [ -n "$(env_get httpAuth_password)" ] || fail "logs not set up – run: haic-monitor logs-setup --url …"
+    audit "haic-monitor logs-export (sealed for $1)"
+    printf 'url=https://%s:%s@%sinsert/journald\n' "$(env_get httpAuth_username)" "$(env_get httpAuth_password)" "${url#https://}" \
+        | age -a -r "$1"
+}
+
 reload_vm() { systemctl kill -s HUP "$VM" 2>/dev/null || systemctl restart "$VM"; }
 
 install_grafana() {
@@ -363,6 +521,12 @@ cmd_status() {
     echo "grafana=$(systemctl is-active grafana-server 2>/dev/null || true) $(dpkg-query -W -f='${Version}' grafana 2>/dev/null || true)"
     echo "data_size=$(du -sh /var/lib/victoria-metrics 2>/dev/null | cut -f1)"
     echo "targets=$(ls "$TARGETS"/*.target 2>/dev/null | xargs -r -n1 basename | sed 's/\.target$//' | tr '\n' ' ')"
+    if [ -n "$(conf_get LOGS_URL)" ]; then
+        echo "logs_url=$(conf_get LOGS_URL)"
+        echo "logs_retention_days=$(conf_get LOGS_RETENTION)"
+        echo "victoria_logs=$(systemctl is-active victoria-logs 2>/dev/null || true) $VL_VERSION"
+        echo "logs_size=$(du -sh /var/lib/victoria-logs 2>/dev/null | cut -f1)"
+    fi
 }
 
 cmd_remove() {
@@ -370,16 +534,17 @@ cmd_remove() {
     [ "$dry_run" = 0 ] || die "remove has no dry run"
     require_setup
     audit "haic-monitor remove"
-    systemctl disable --now "$VM" grafana-server >/dev/null 2>&1 || true
-    rm -f "${VM_DROPIN:?}" "${GF_DROPIN:?}" "$GF_PROV/datasources/haic.yaml" "$GF_PROV/dashboards/haic.yaml"
+    systemctl disable --now "$VM" grafana-server victoria-logs >/dev/null 2>&1 || true
+    rm -f "${VM_DROPIN:?}" "${GF_DROPIN:?}" "$GF_PROV/datasources/haic.yaml" "$GF_PROV/dashboards/haic.yaml" \
+        "$GF_PROV/datasources/haic-logs.yaml" "${VL_UNIT:?}" "${VL_ENV:?}"
     rm -rf "${TARGETS:?}" "${GF_DASH:?}"
     rm -f "${CONF:?}"
     systemctl daemon-reload
     echo "monitoring removed: VictoriaMetrics and Grafana stopped and disabled, haic configuration and agent credentials deleted"
-    echo "kept: data in /var/lib/victoria-metrics and /var/lib/grafana, the packages, Grafana's apt source, $GF_PASS"
+    echo "kept: data in /var/lib/victoria-metrics, /var/lib/victoria-logs and /var/lib/grafana, the packages and $VL_DIR, Grafana's apt source, $GF_PASS"
 }
 
-[ $# -ge 1 ] || die "usage: haic-monitor setup|status|target-add|target-list|target-del|admin-reset|remove"
+[ $# -ge 1 ] || die "usage: haic-monitor setup|status|target-add|target-list|target-del|admin-reset|logs-setup|logs-export|remove"
 action=$1
 shift
 case "$action" in
@@ -390,5 +555,7 @@ case "$action" in
     target-del)  cmd_target_del "$@" ;;
     remove)      cmd_remove "$@" ;;
     admin-reset) cmd_admin_reset "$@" ;;
+    logs-setup)  cmd_logs_setup "$@" ;;
+    logs-export) cmd_logs_export "$@" ;;
     *)           die "action not allowed: $action" ;;
 esac

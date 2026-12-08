@@ -7,6 +7,8 @@
 #   haic-agent status
 #   haic-agent export <age-recipient>     sealed credentials for the collector
 #   haic-agent remove
+#   haic-agent logs-setup                 (sealed ingest URL on stdin, from haic-monitor logs-export)
+#   haic-agent logs-remove
 #
 # Debian's prometheus-node-exporter listens on :9100 with TLS (a self-signed
 # certificate the collector pins – name "haic-agent") and basic auth (user
@@ -16,6 +18,13 @@
 # MCP monitoring_link). Extra collectors: systemd states of the managed
 # services, and haic-health's results (textfile haic_health.prom, written by
 # its hourly run).
+#
+# Logs: Debian's systemd-journal-upload sends the journal over HTTPS (system
+# CA bundle, no client certificate) to the collector's ingest URL, which
+# arrives sealed and contains the ingest credentials – the config is
+# readable only by root and the service (group systemd-journal, whose members
+# can read all logs anyway). The first start begins at the current end of
+# the journal, not with its whole history.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
@@ -35,6 +44,56 @@ DROPIN=/etc/systemd/system/$SVC.service.d/haic.conf
 UNITS_RE='(nginx|named|mariadb|php[0-9.]+-fpm|fail2ban|ssh|restic-rest-server|victoria-metrics|grafana-server|postfix|cron)\.service'
 
 configured() { [ -s "$WEBCONF" ] && [ -f "$DROPIN" ]; }
+
+UPLOAD_CONF=/etc/systemd/journal-upload.conf.d/haic.conf
+UPLOAD_STATE_DIR=/var/lib/private/systemd/journal-upload
+IDENTITY=/etc/haic/transport/identity
+
+cmd_logs_setup() {
+    [ $# -eq 0 ] || die "usage: haic-agent logs-setup < sealed-url"
+    [ "$(id -u)" -eq 0 ] || fail "must run as root"
+    [ -s "$IDENTITY" ] || fail "no transport key – run: haic-secret pubkey"
+    local plain url
+    plain=$(head -c 4096 | age -d -i "$IDENTITY" 2>/dev/null) || die "cannot decrypt (not sealed for this server's key)"
+    url=$(sed -n 's/^url=//p' <<<"$plain")
+    unset plain
+    [[ $url =~ ^https://[a-z0-9_-]{1,32}:[A-Za-z0-9]{20,64}@[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?/insert/journald$ ]] \
+        || die "the sealed data is not a haic ingest URL"
+    dpkg-query -W -f='${db:Status-Abbrev}' systemd-journal-remote 2>/dev/null | grep -q '^ii' || {
+        apt-get update -q
+        apt-get install -y -q -o DPkg::Lock::Timeout=120 -- systemd-journal-remote
+    }
+    audit "haic-agent logs-setup ${url#*@}"
+    install -d -m 755 "${UPLOAD_CONF%/*}"
+    install -o root -g systemd-journal -m 640 /dev/null "$UPLOAD_CONF"
+    printf '%s\n' "# Managed by haic-agent – contains the ingest credentials." "[Upload]" "URL=$url" \
+        "ServerKeyFile=-" "ServerCertificateFile=-" "TrustedCertificateFile=/etc/ssl/certs/ca-certificates.crt" > "$UPLOAD_CONF"
+    unset url
+    # start at the current end of the journal, not with its whole history
+    if [ ! -s "$UPLOAD_STATE_DIR/state" ]; then
+        local cursor
+        cursor=$(journalctl -q -n 1 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p')
+        if [ -n "$cursor" ]; then
+            install -d -m 700 /var/lib/private /var/lib/private/systemd
+            install -d -m 755 "$UPLOAD_STATE_DIR"
+            printf 'LAST_CURSOR=%s\n' "$cursor" > "$UPLOAD_STATE_DIR/state"
+        fi
+    fi
+    systemctl enable systemd-journal-upload >/dev/null 2>&1
+    systemctl restart systemd-journal-upload
+    sleep 3
+    systemctl is-active --quiet systemd-journal-upload \
+        || fail "journal upload did not start: $(journalctl -u systemd-journal-upload -n 3 --no-pager -o cat | grep -v '@' | tr '\n' ' ')"
+    echo "logs: the journal is sent to the collector (systemd-journal-upload, from now on)"
+}
+
+cmd_logs_remove() {
+    [ $# -eq 0 ] || die "usage: haic-agent logs-remove"
+    audit "haic-agent logs-remove"
+    systemctl disable --now systemd-journal-upload >/dev/null 2>&1 || true
+    rm -f "${UPLOAD_CONF:?}"
+    echo "logs: journal upload stopped, ingest credentials deleted"
+}
 
 render_dropin() {
     printf '%s\n' "# Managed by haic-agent." "[Service]" "ExecStart=" \
@@ -94,11 +153,16 @@ cmd_setup() {
 
 cmd_status() {
     [ $# -eq 0 ] || die "usage: haic-agent status"
-    if ! configured; then echo "configured=no"; return 0; fi
+    if ! configured; then
+        echo "configured=no"
+        echo "journal_upload=$([ -f "$UPLOAD_CONF" ] && systemctl is-active systemd-journal-upload 2>/dev/null || echo off)"
+        return 0
+    fi
     echo "configured=yes"
     echo "node_exporter=$(systemctl is-active "$SVC" 2>/dev/null || true)"
     echo "certificate_expires=$(openssl x509 -in "$CERT" -noout -enddate 2>/dev/null | cut -d= -f2)"
     echo "textfile_metrics=$(ls "$TEXTFILE"/*.prom 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')"
+    echo "journal_upload=$([ -f "$UPLOAD_CONF" ] && systemctl is-active systemd-journal-upload 2>/dev/null || echo off)"
 }
 
 cmd_export() {
@@ -122,7 +186,7 @@ cmd_remove() {
     echo "remove the firewall rule too: haic-firewall remove metrics from <collector address>"
 }
 
-[ $# -ge 1 ] || die "usage: haic-agent setup|status|export|remove"
+[ $# -ge 1 ] || die "usage: haic-agent setup|status|export|remove|logs-setup|logs-remove"
 action=$1
 shift
 case "$action" in
@@ -130,5 +194,7 @@ case "$action" in
     status) cmd_status "$@" ;;
     export) cmd_export "$@" ;;
     remove) cmd_remove "$@" ;;
+    logs-setup)  cmd_logs_setup "$@" ;;
+    logs-remove) cmd_logs_remove "$@" ;;
     *)      die "action not allowed: $action" ;;
 esac
