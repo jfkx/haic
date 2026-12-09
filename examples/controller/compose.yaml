@@ -11,7 +11,14 @@
 #   docker compose logs haic                 prints the instance public SSH key
 #   docker compose exec haic claude          work with the instance
 #
-# Updating haic: docker compose build --pull --no-cache && docker compose up -d
+# Updating haic:
+#   docker compose build --pull && docker compose up -d && docker builder prune -f --filter until=168h
+# Every build leaves layers in Docker's build cache (on a frequently updated
+# instance it grew to ~12 GB); the prune removes cache older than a week. Or
+# a weekly cron entry of root on the host:
+#   30 3 * * 0 /usr/bin/docker builder prune -f --filter until=168h
+# Images that are no longer used (e.g. of a renamed instance):
+#   docker image ls haic-controller   then   docker image rm haic-controller:<old>
 # (this file is not part of the image – compare it with the template now and
 # then; container options belong in .env)
 services:
