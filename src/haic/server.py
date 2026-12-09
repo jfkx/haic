@@ -177,23 +177,6 @@ async def package_updates(server: str) -> str:
     return _text(await _helper(server, "haic-pkg", "updates", timeout=180))
 
 
-@write_tool(WRITE)
-async def housekeeping_setup(server: str) -> str:
-    """Daily cleanup of haic's own leftovers on a server: the copies haic
-    makes of configuration files before each change
-    (/var/backups/haic/{web,dns,guard}) older than 90 days, always keeping
-    the newest 10 of each file. Never touches database dumps, archives of
-    deleted zones/sites, DNSSEC keys. Shows what would go now."""
-    return _text(await _helper(server, "haic-housekeeping", "setup"))
-
-
-@mcp.tool(annotations=READ_ONLY)
-async def housekeeping_status(server: str) -> str:
-    """haic housekeeping: timer state, number and size of config copies per
-    directory, how many could be removed now."""
-    return _text(await _helper(server, "haic-housekeeping", "status"))
-
-
 @mcp.tool(annotations=READ_ONLY)
 async def auto_updates_status(server: str) -> str:
     """Automatic security updates (key=value): on/off, origins (only
@@ -262,6 +245,23 @@ async def package_install(server: str, packages: list[str]) -> str:
     if not packages:
         raise ToolError("no packages given")
     return _text(await _helper(server, "haic-pkg", "install", *packages, timeout=900))
+
+
+@write_tool(WRITE)
+async def housekeeping_setup(server: str) -> str:
+    """Daily cleanup of haic's own leftovers on a server: the copies haic
+    makes of configuration files before each change
+    (/var/backups/haic/{web,dns,guard}) older than 90 days, always keeping
+    the newest 10 of each file. Never touches database dumps, archives of
+    deleted zones/sites, DNSSEC keys. Shows what would go now."""
+    return _text(await _helper(server, "haic-housekeeping", "setup"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def housekeeping_status(server: str) -> str:
+    """haic housekeeping: timer state, number and size of config copies per
+    directory, how many could be removed now."""
+    return _text(await _helper(server, "haic-housekeeping", "status"))
 
 
 @write_tool(WRITE)
