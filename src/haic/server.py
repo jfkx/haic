@@ -21,7 +21,7 @@ BASE_INSTRUCTIONS = """\
 Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on Debian 13.
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
-Write tools: helpers_update, package_install, auto_updates_set, firewall_*, dns_setup, dns_zone_add/delete,
+Write tools: helpers_update, package_install, auto_updates_set, housekeeping_setup, firewall_*, dns_setup, dns_zone_add/delete,
 dns_zone_dnssec, dns_record_add/delete, dns_secondary_setup/add/delete, cert_setup/link/issue/delete, web_setup,
 site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
@@ -245,6 +245,23 @@ async def package_install(server: str, packages: list[str]) -> str:
     if not packages:
         raise ToolError("no packages given")
     return _text(await _helper(server, "haic-pkg", "install", *packages, timeout=900))
+
+
+@write_tool(WRITE)
+async def housekeeping_setup(server: str) -> str:
+    """Daily cleanup of haic's own leftovers on a server: the copies haic
+    makes of configuration files before each change
+    (/var/backups/haic/{web,dns,guard}) older than 90 days, always keeping
+    the newest 10 of each file. Never touches database dumps, archives of
+    deleted zones/sites, DNSSEC keys. Shows what would go now."""
+    return _text(await _helper(server, "haic-housekeeping", "setup"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def housekeeping_status(server: str) -> str:
+    """haic housekeeping: timer state, number and size of config copies per
+    directory, how many could be removed now."""
+    return _text(await _helper(server, "haic-housekeeping", "status"))
 
 
 @write_tool(WRITE)

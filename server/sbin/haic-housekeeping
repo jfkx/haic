@@ -1,0 +1,121 @@
+#!/bin/bash
+# haic-housekeeping – remove old copies haic made of configuration files.
+#
+# Usage:
+#   haic-housekeeping setup            daily timer (05:15)
+#   haic-housekeeping run [--dry-run]  (timer; --dry-run lists what would go)
+#   haic-housekeeping status
+#
+# Every configuration change made by haic first copies the original file to
+# /var/backups/haic/{web,dns,guard}/<file>.<YYYYMMDD-HHMMSS>; nothing else
+# ever removes these copies. This removes copies older than 90 days, but
+# always keeps the newest 10 of each file. The age comes from the timestamp
+# in the name (cp -p keeps the original's modification time).
+#
+# Never touched: database dumps (own retention), archives of deleted zones
+# (*.zone.*) and sites (*-files-*.tar.gz), DNSSEC keys (dns/keys/,
+# keys-*.tar.gz), restores (cleaned after 7 days by their own rule).
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-housekeeping: $*" >&2; exit 2; }
+fail() { echo "haic-housekeeping: $*" >&2; exit 1; }
+
+ROOT=""
+test_mode=0
+# Test mode (non-root): HAIC_HOUSEKEEPING_ROOT is put in front of the paths.
+if [ "$(id -u)" -ne 0 ] && [ -n "${HAIC_HOUSEKEEPING_ROOT:-}" ]; then
+    ROOT=$HAIC_HOUSEKEEPING_ROOT
+    test_mode=1
+fi
+DIRS=("$ROOT/var/backups/haic/web" "$ROOT/var/backups/haic/dns" "$ROOT/var/backups/haic/guard")
+KEEP=10
+AGE_DAYS=90
+UNIT=/etc/systemd/system/haic-housekeeping
+STAMP_RE='^(.+)\.([0-9]{8})-([0-9]{6})$'
+
+audit() { [ "$test_mode" = 1 ] || logger -t haic -- "$*" 2>/dev/null || true; }
+
+# Old config copies, one path per line.
+candidates() {
+    local cutoff dir name base day
+    cutoff=$(date -d "-$AGE_DAYS days" +%Y%m%d)
+    for dir in "${DIRS[@]}"; do
+        [ -d "$dir" ] || continue
+        # base<TAB>stamp<TAB>path, newest first per base
+        find "$dir" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' | while IFS= read -r name; do
+            [[ $name =~ $STAMP_RE ]] || continue
+            base=${BASH_REMATCH[1]}
+            case "$name" in *.zone.*|keys-*|*-files-*) continue ;; esac
+            printf '%s\t%s%s\t%s\n' "$base" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$dir/$name"
+        done | sort -t$'\t' -k1,1 -k2,2r | awk -F'\t' -v keep="$KEEP" -v cutoff="$cutoff" '
+            $1 != prev { prev = $1; n = 0 }
+            { n++; if (n > keep && substr($2, 1, 8) < cutoff) print $3 }'
+    done
+}
+
+cmd_run() {
+    local dry=0
+    case "${1:-}" in
+        "") ;;
+        --dry-run) dry=1 ;;
+        *) die "usage: haic-housekeeping run [--dry-run]" ;;
+    esac
+    [ $# -le 1 ] || die "usage: haic-housekeeping run [--dry-run]"
+    [ "$test_mode" = 1 ] || [ "$(id -u)" -eq 0 ] || fail "must run as root"
+    local f n=0 bytes=0
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        n=$((n + 1))
+        bytes=$((bytes + $(stat -c %s "$f" 2>/dev/null || echo 0)))
+        if [ "$dry" = 1 ]; then echo "would remove: $f"; else rm -f -- "$f"; fi
+    done < <(candidates)
+    if [ "$n" = 0 ]; then
+        echo "nothing to remove (config copies older than $AGE_DAYS days beyond the newest $KEEP of each file)"
+        return 0
+    fi
+    if [ "$dry" = 1 ]; then
+        echo "would remove $n old config copies ($(numfmt --to=iec "$bytes"))"
+    else
+        audit "haic-housekeeping removed $n old config copies ($(numfmt --to=iec "$bytes"))"
+        echo "removed $n old config copies ($(numfmt --to=iec "$bytes"))"
+    fi
+}
+
+cmd_status() {
+    [ $# -eq 0 ] || die "usage: haic-housekeeping status"
+    local dir
+    echo "timer=$(systemctl is-enabled haic-housekeeping.timer 2>/dev/null || echo off)"
+    for dir in "${DIRS[@]}"; do
+        [ -d "$dir" ] || continue
+        echo "copies.$(basename "$dir")=$(find "$dir" -maxdepth 1 \( -type f -o -type l \) -regextype egrep \
+            -regex '.*\.[0-9]{8}-[0-9]{6}' ! -name '*.zone.*' | wc -l) ($(du -sh "$dir" 2>/dev/null | cut -f1) in $(basename "$dir")/)"
+    done
+    echo "removable_now=$(candidates | grep -c . || true)"
+}
+
+cmd_setup() {
+    [ $# -eq 0 ] || die "usage: haic-housekeeping setup"
+    [ "$(id -u)" -eq 0 ] || fail "must run as root"
+    audit "haic-housekeeping setup"
+    printf '%s\n' "# Managed by haic-housekeeping." "[Unit]" "Description=haic: remove old config copies" "" \
+        "[Service]" "Type=oneshot" "ExecStart=/usr/local/sbin/haic-housekeeping run" "Nice=10" \
+        > "$UNIT.service"
+    printf '%s\n' "# Managed by haic-housekeeping." "[Unit]" "Description=haic: housekeeping" "" \
+        "[Timer]" "OnCalendar=*-*-* 05:15:00" "RandomizedDelaySec=15m" "Persistent=true" "" \
+        "[Install]" "WantedBy=timers.target" > "$UNIT.timer"
+    systemctl daemon-reload
+    systemctl enable --now haic-housekeeping.timer >/dev/null 2>&1
+    echo "housekeeping timer on: daily 05:15, config copies older than $AGE_DAYS days beyond the newest $KEEP of each file"
+    cmd_run --dry-run
+}
+
+[ $# -ge 1 ] || die "usage: haic-housekeeping setup|run|status"
+action=$1
+shift
+case "$action" in
+    setup)  cmd_setup "$@" ;;
+    run)    cmd_run "$@" ;;
+    status) cmd_status "$@" ;;
+    *)      die "action not allowed: $action" ;;
+esac
