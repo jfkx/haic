@@ -48,6 +48,16 @@ otherwise go unread in /var/mail/root.
   `db_restore`) – ask first.
 - haic-health `backup`: warn after 36 h without a snapshot, crit after 72 h.
 
+## Housekeeping
+
+- `housekeeping_setup <server>` once per server: a daily timer removes the
+  copies haic makes of configuration files before each change, when older
+  than 90 days – the newest 10 of each file always stay. Database dumps,
+  archives of deleted zones/sites and DNSSEC keys are never touched.
+  `housekeeping_status` shows counts and sizes.
+- Docker (build cache, old images) is not haic's: it belongs to the host
+  owner (see the controller deployment template).
+
 ## Monitoring (roles monitoring, monitoring-agent)
 
 - Collector: `monitoring_setup <server> url=https://<grafana host>/` –
