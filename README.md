@@ -29,6 +29,11 @@ docker compose logs haic                # instance public SSH key → bootstrap
 docker compose exec haic claude
 ```
 
+Update: `docker compose build --pull && docker compose up -d && docker builder prune -f --filter until=168h`.
+Every build leaves layers in Docker's build cache – without the prune (or a
+weekly root cron entry with the same `docker builder prune` command) it grows
+by gigabytes. Docker on the host is the host owner's, not haic's.
+
 To chat with the controller from claude.ai/code or the Claude mobile app, set
 `HAIC_REMOTE_CONTROL=1` in `.env` and `docker compose up -d`: the container
 then runs Claude Code Remote Control (session `haic-<instance>`). On the first
