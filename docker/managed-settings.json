@@ -14,6 +14,9 @@
       "Read(~/.ssh/**)",
       "Edit(~/.ssh/**)",
       "Write(~/.ssh/**)"
+    ],
+    "ask": [
+      "mcp__haic__server_reboot"
     ]
   }
 }

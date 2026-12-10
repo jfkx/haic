@@ -1,0 +1,116 @@
+#!/bin/bash
+# haic-power – controlled reboot of a server.
+#
+# Usage:
+#   haic-power status               reboot needed?, uptime, blockers (key=value)
+#   haic-power reboot [--force]     reboot in 60 seconds, after the checks
+#   haic-power cancel               cancel a scheduled reboot
+#
+# reboot refuses unless a reboot is needed (/run/reboot-required, or a newer
+# kernel installed than running) – --force only when the user asked for a
+# reboot anyway. It always refuses while work is running that must not be
+# cut off (off-site backup, database dump, package installation, certificate
+# renewal, a prune/check on a backup host) or within 10 minutes after the
+# last boot (no reboot loops). The reboot is scheduled 60 seconds ahead
+# (transient unit haic-reboot), so the caller's connection ends cleanly and
+# cancel can still stop it.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "haic-power: $*" >&2; exit 2; }
+fail() { echo "haic-power: $*" >&2; exit 1; }
+audit() { logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
+MIN_UPTIME=600
+DELAY=60
+# (not unattended-upgrades.service: on Debian it runs all the time, only to
+#  finish upgrades at shutdown; the upgrades themselves run in apt-daily-upgrade)
+BUSY_UNITS=(haic-backup.service haic-db-backup.service apt-daily.service apt-daily-upgrade.service
+            certbot.service 'haic-backup-prune@*.service' 'haic-backup-check@*.service')
+
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+# why a reboot is needed (empty = not needed)
+needed() {
+    local why=""
+    if [ -e /run/reboot-required ]; then
+        why="reboot-required ($(tr '\n' ' ' < /run/reboot-required.pkgs 2>/dev/null | head -c 120))"
+    fi
+    local running newest
+    running=$(uname -r)
+    newest=$(ls /boot/vmlinuz-* 2>/dev/null | sed 's#^/boot/vmlinuz-##' | sort -V | tail -n 1 || true)
+    if [ -n "$newest" ] && [ "$newest" != "$running" ]; then
+        why="${why:+$why; }kernel $newest installed, $running running"
+    fi
+    echo "${why% }"
+}
+
+# work that must not be cut off (empty = none)
+blockers() {
+    local b="" u
+    for u in $(systemctl list-units --no-legend --plain --state=active,activating,deactivating "${BUSY_UNITS[@]}" 2>/dev/null | awk '{ print $1 }'); do
+        b+="$u "
+    done
+    pgrep -x 'apt|apt-get|dpkg' >/dev/null 2>&1 && b+="package-manager "
+    pgrep -f '^/usr/bin/restic ' >/dev/null 2>&1 && b+="restic "
+    if [ "$(uptime_s)" -lt "$MIN_UPTIME" ]; then
+        b+="uptime-below-$((MIN_UPTIME / 60))-minutes "
+    fi
+    echo "${b% }"
+}
+
+scheduled() { systemctl is-active --quiet haic-reboot.timer 2>/dev/null; }
+
+cmd_status() {
+    [ $# -eq 0 ] || die "usage: haic-power status"
+    local n b
+    n=$(needed)
+    b=$(blockers)
+    echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+    echo "uptime_minutes=$(( $(uptime_s) / 60 ))"
+    echo "kernel=$(uname -r)"
+    echo "reboot_needed=${n:-no}"
+    echo "blockers=${b:-none}"
+    echo "scheduled=$(scheduled && echo "yes ($(systemctl show -p NextElapseUSecRealtime --value haic-reboot.timer 2>/dev/null))" || echo no)"
+}
+
+cmd_reboot() {
+    local force=0
+    case "${1:-}" in
+        "") ;;
+        --force) force=1 ;;
+        *) die "usage: haic-power reboot [--force]" ;;
+    esac
+    [ $# -le 1 ] || die "usage: haic-power reboot [--force]"
+    [ "$(id -u)" -eq 0 ] || fail "must run as root"
+    scheduled && fail "a reboot is already scheduled (haic-power cancel to stop it)"
+    local n b
+    n=$(needed)
+    b=$(blockers)
+    [ -n "$n" ] || [ "$force" = 1 ] || fail "no reboot needed (no /run/reboot-required, running kernel is the newest) – --force only on the user's explicit request"
+    [ -z "$b" ] || fail "not now – still running: $b"
+    audit "haic-power reboot in ${DELAY}s – ${n:-forced}"
+    systemd-run --quiet --unit=haic-reboot --description="haic: reboot" --on-active="${DELAY}s" \
+        /usr/bin/systemctl reboot
+    echo "reboot scheduled in ${DELAY} seconds (${n:-forced}); boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+    echo "cancel within that time: haic-power cancel"
+}
+
+cmd_cancel() {
+    [ $# -eq 0 ] || die "usage: haic-power cancel"
+    [ "$(id -u)" -eq 0 ] || fail "must run as root"
+    scheduled || { echo "no reboot scheduled"; return 0; }
+    systemctl stop haic-reboot.timer
+    audit "haic-power reboot cancelled"
+    echo "scheduled reboot cancelled"
+}
+
+[ $# -ge 1 ] || die "usage: haic-power status|reboot|cancel"
+action=$1
+shift
+case "$action" in
+    status) cmd_status "$@" ;;
+    reboot) cmd_reboot "$@" ;;
+    cancel) cmd_cancel "$@" ;;
+    *)      die "action not allowed: $action" ;;
+esac
