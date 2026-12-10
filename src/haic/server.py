@@ -21,7 +21,7 @@ BASE_INSTRUCTIONS = """\
 Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on Debian 13.
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
-Write tools: helpers_update, package_install, auto_updates_set, housekeeping_setup, firewall_*, dns_setup, dns_zone_add/delete,
+Write tools: helpers_update, package_install, auto_updates_set, housekeeping_setup, server_reboot, firewall_*, dns_setup, dns_zone_add/delete,
 dns_zone_dnssec, dns_record_add/delete, dns_secondary_setup/add/delete, cert_setup/link/issue/delete, web_setup,
 site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
@@ -74,6 +74,15 @@ def _error(res: remote.Result) -> ToolError:
         msg += (" (helper not deployed on the server or not in sudoers –"
                 " bootstrap the server, then helpers_update)")
     return ToolError(f"exit code {res.rc}: {msg}")
+
+
+def _kv(text: str) -> dict[str, str]:
+    out = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            out[k.strip()] = v.strip()
+    return out
 
 
 def _text(res: remote.Result) -> str:
@@ -245,6 +254,51 @@ async def package_install(server: str, packages: list[str]) -> str:
     if not packages:
         raise ToolError("no packages given")
     return _text(await _helper(server, "haic-pkg", "install", *packages, timeout=900))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def server_reboot_status(server: str) -> str:
+    """Whether a server needs a reboot (key=value): reboot_needed (reason or
+    no), blockers (work that must not be cut off: backup, database dump,
+    package installation, certificate renewal; or uptime under 10 minutes),
+    scheduled reboot, boot_id, uptime."""
+    return _text(await _helper(server, "haic-power", "status"))
+
+
+@write_tool(DESTRUCTIVE)
+async def server_reboot(server: str, force: bool = False, wait: bool = True) -> str:
+    """Reboot a server – ONLY when the user asked for it in this conversation.
+    Refused unless a reboot is needed (pending kernel / reboot-required) –
+    force=True only if the user explicitly wants a reboot anyway – and
+    always while a backup, database dump, package installation or
+    certificate renewal runs, or within 10 minutes after boot. The reboot
+    starts 60 seconds later. wait=True waits until the server is back
+    (new boot id, up to 10 minutes) and returns its health check. If this
+    controller runs on that server, it restarts too – then report after
+    the restart instead (wait=False)."""
+    before = _kv(_text(await _helper(server, "haic-power", "status")))
+    args = ["reboot"] + (["--force"] if force else [])
+    out = _text(await _helper(server, "haic-power", *args))
+    if not wait:
+        return out
+    await asyncio.sleep(75)
+    deadline = asyncio.get_running_loop().time() + 600
+    after: dict[str, str] = {}
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            res = await _helper(server, "haic-power", "status", timeout=20)
+            if res.ok:
+                after = _kv(res.stdout)
+                if after.get("boot_id") and after.get("boot_id") != before.get("boot_id"):
+                    break
+        except ToolError:
+            pass
+        await asyncio.sleep(15)
+    else:
+        raise ToolError(f"{server} did not come back within 10 minutes after the reboot – check the console")
+    health = await health_check(server)
+    return (f"{out.strip()}\n{server} is back: uptime {after.get('uptime_minutes')} min, kernel {after.get('kernel')}, "
+            f"reboot needed: {after.get('reboot_needed')}\nhealth check: {health}")
 
 
 @write_tool(WRITE)

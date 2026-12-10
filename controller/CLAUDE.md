@@ -93,8 +93,15 @@ otherwise go unread in /var/mail/root.
 - Everything else (point releases, Docker, other repositories) stays
   manual: `package_updates` lists it; ask before installing.
 - After a kernel or libc update the server needs a reboot: haic-health
-  reports `reboot required` / `kernel` – plan it with the user, haic never
-  reboots.
+  reports `reboot required` / `kernel`. Reboot only when the user asks for
+  it in the conversation: `server_reboot_status` first (blockers?), then
+  `server_reboot` – Claude Code always asks the user to approve it (a
+  managed "ask" rule; never pre-approve it). It is refused unless a reboot
+  is needed (`force` only on the user's explicit wish) and while backups,
+  dumps, package installation or certificate renewal run; it starts 60 s
+  later (`haic-power cancel` stops it) and with wait=true returns the health
+  check after the server is back. If this controller runs on that server,
+  use wait=false – the controller restarts too; report after it.
 - `restart` in haic-health lists services that still run replaced
   libraries (e.g. after an OpenSSL update; needrestart in list mode, it
   restarts nothing). Restart them with `service_restart` after asking

@@ -198,3 +198,48 @@ def test_logs_link_hands_over_only_ciphertext(fake):
         ("owl", "haic-agent", ("logs-setup",)),
     ]
     assert "AGENTCREDS" not in (tmp / "audit.jsonl").read_text()
+
+
+@pytest.mark.parametrize("args", [(), ("status", "x"), ("reboot", "now"), ("reboot", "--force", "x"),
+                                  ("cancel", "x"), ("poweroff",), ("shutdown",)])
+def test_power_rejects(args):
+    res = run("haic-power", *args)
+    assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
+def test_power_status_runs_unprivileged():
+    res = run("haic-power", "status")
+    assert res.returncode == 0, res.stderr
+    keys = {l.split("=", 1)[0] for l in res.stdout.splitlines()}
+    assert {"boot_id", "uptime_minutes", "kernel", "reboot_needed", "blockers", "scheduled"} <= keys
+
+
+def test_reboot_is_an_ask_rule_in_the_controller():
+    settings = json.loads((SBIN.parents[1] / "docker" / "managed-settings.json").read_text())
+    assert "mcp__haic__server_reboot" in settings["permissions"]["ask"]
+    assert "mcp__haic__server_reboot" not in settings["permissions"]["allow"]
+
+
+def test_server_reboot_waits_for_a_new_boot(fake, monkeypatch):
+    server, calls, _, _ = fake
+    from haic import remote
+    boots = iter(["old", "old", "new"])
+
+    async def helper(srv, name, *args, timeout=60, input=None):
+        calls.append((srv, name, args))
+        if args == ("status",):
+            return remote.Result(0, f"boot_id={next(boots)}\nuptime_minutes=1\nkernel=k\nreboot_needed=no\n", "")
+        return remote.Result(0, "reboot scheduled in 60 seconds", "")
+
+    async def no_sleep(_):
+        return None
+
+    async def health(srv):
+        return {"status": "ok"}
+
+    monkeypatch.setattr(server, "_helper", helper)
+    monkeypatch.setattr(server.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(server, "health_check", health)
+    out = asyncio.run(server.server_reboot(server="owl"))
+    assert ("owl", "haic-power", ("reboot",)) in calls
+    assert "owl is back" in out and "'status': 'ok'" in out
