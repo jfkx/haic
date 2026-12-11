@@ -12,6 +12,9 @@ class Check:
     status: str          # ok | warn | crit
     name: str
     detail: str
+    # "server" = haic-health on the server (the checks its alerts and the
+    # daily summary count); "controller" = added by the MCP server
+    source: str = "server"
 
 
 def parse(text: str) -> list[Check]:
@@ -33,6 +36,9 @@ def summarize(checks: list[Check], verbose: bool = False) -> dict:
         "status": worst(c.status for c in checks),
         "problems": [asdict(c) for c in problems],
         "ok": sum(c.status == "ok" for c in checks),
+        # kept apart so the count matches the server's own alerts / daily summary
+        "server_checks": sum(c.source == "server" for c in checks),
+        "controller_checks": [c.name for c in checks if c.source == "controller"],
     }
     if verbose:
         out["checks"] = [asdict(c) for c in checks]

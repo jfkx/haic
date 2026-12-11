@@ -883,7 +883,12 @@ async def health_check(server: str | None = None, verbose: bool = False) -> dict
     sites (HTTPS answer and the certificate nginx actually serves), DNS
     (secondaries in sync, delegation), database dumps (age, timer), fail2ban,
     and whether the haic helpers are up to date. Status per check: ok / warn /
-    crit; problems first. verbose=True lists every check."""
+    crit; problems first. verbose=True lists every check.
+
+    server_checks counts the checks haic-health ran on the server – the same
+    number its alerts and daily summary report; controller_checks names the
+    ones added here (helpers: installed bundle vs the signed release). Report
+    counts that way, e.g. "33 server checks ok, helpers up to date"."""
     names = [server] if server else [s["name"] for s in list_servers()]
     try:
         rel = await _release()
@@ -900,15 +905,17 @@ async def health_check(server: str | None = None, verbose: bool = False) -> dict
             return health.summarize([health.Check("crit", "haic-health", str(_error(res)))], verbose)
         checks = health.parse(res.stdout)
         if rel is None:
-            checks.append(health.Check("warn", "helpers", f"cannot fetch the signed release: {rel_error}"))
+            checks.append(health.Check("warn", "helpers", f"cannot fetch the signed release: {rel_error}",
+                                       "controller"))
         else:
             st = await _helper(name, "haic-update", "status")
             installed = release.parse_manifest(st.stdout).get("version", "")
             if installed == rel.version:
-                checks.append(health.Check("ok", "helpers", f"up to date ({installed[:7]})"))
+                checks.append(health.Check("ok", "helpers", f"up to date ({installed[:7]})", "controller"))
             else:
                 checks.append(health.Check("warn", "helpers",
-                                           f"installed {installed[:7] or 'none'}, latest {rel.version[:7]} – helpers_update"))
+                                           f"installed {installed[:7] or 'none'}, latest {rel.version[:7]} – helpers_update",
+                                           "controller"))
         return health.summarize(checks, verbose)
 
     results = await asyncio.gather(*(one(n) for n in names))
