@@ -17,3 +17,11 @@ def test_worst():
     assert health.worst(["ok", "ok"]) == "ok"
     assert health.worst(["ok", "warn"]) == "warn"
     assert health.worst([]) == "ok"
+
+
+def test_server_and_controller_counts():
+    checks = health.parse(OUT) + [health.Check("ok", "helpers", "up to date", "controller")]
+    s = health.summarize(checks)
+    assert s["server_checks"] == 4                # what haic-health itself reports
+    assert s["controller_checks"] == ["helpers"]
+    assert s["ok"] == 3
