@@ -6,7 +6,11 @@
 #        haic-health alerts-status
 #        haic-health alerts-set ntfy <url> [<token>]
 #        haic-health alerts-set discord <webhook-url>
-#        haic-health alerts-remove ntfy|discord
+#        haic-health alerts-set telegram <bot-token>
+#        haic-health alerts-set telegram-chat alerts|reports <chat-id>|-
+#        haic-health alerts-chats             chats the Telegram bot can see
+#        haic-health alerts-route ntfy|discord all|alerts|reports|off
+#        haic-health alerts-remove ntfy|discord|telegram
 #        haic-health alerts-test
 #        haic-health alerts-summary on [HH:MM] | off
 #        haic-health summary                  timer: daily report to the channels
@@ -26,9 +30,18 @@
 #
 # Alerts: haic-health.timer runs `run` hourly; it compares the problems with
 # the previous run and notifies only about changes (new problem, other
-# severity, resolved) to ntfy and/or Discord. The ntfy topic URL / token and
-# the Discord webhook are secrets: kept in /etc/haic/alerts.conf (root, 0600),
-# shown masked, never logged.
+# severity, resolved) to ntfy, Discord and/or Telegram. The ntfy topic URL /
+# token, the Discord webhook and the Telegram bot token are secrets: kept in
+# /etc/haic/alerts.conf (root, 0600), shown masked, never logged, never on a
+# command line (curl reads them from a pipe – /proc is readable by all).
+#
+# Two kinds of messages: alerts (a new or worse problem) and reports (the
+# daily summary, resolved problems, info: haic actions since the last run
+# and a reboot). Telegram: alerts go to the alerts chat, reports to the
+# reports chat (mute it in Telegram) – without a reports chat they go to the
+# alerts chat as silent messages. ntfy/Discord take a route (all, alerts,
+# reports, off); reports are sent with low priority (ntfy) / as silent
+# messages (Discord). off keeps the channel configured but sends nothing.
 #
 # Daily summary (alerts-summary on): haic-health-summary.timer sends a report
 # every day even when all is fine – status and problems, counts of
@@ -47,12 +60,17 @@ UNIT=/etc/systemd/system/haic-health
 NTFY_RE='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_-]{1,64}$'
 NTFY_TOKEN_RE='^tk_[A-Za-z0-9]{10,64}$'
 DISCORD_RE='^https://(discord\.com|discordapp\.com|canary\.discord\.com)/api/webhooks/[0-9]{5,25}/[A-Za-z0-9_-]{20,100}$'
+TG_TOKEN_RE='^[0-9]{5,15}:[A-Za-z0-9_-]{30,50}$'
+TG_CHAT_RE='^(-?[0-9]{5,20}|@[A-Za-z][A-Za-z0-9_]{4,31})$'
+TG_API=https://api.telegram.org
 
 # Test mode (non-root only; under sudo the uid is 0 and it is ignored):
 # HAIC_HEALTH_STATE_DIR = state directory, HAIC_HEALTH_INPUT = file with
 # check output to use instead of running the checks; notifications are
 # printed instead of sent. HAIC_HEALTH_ACTIONS = file with journal lines
-# (short-iso) for the haic activity section of the summary.
+# (short-iso) for the haic activity section of the summary and the info
+# message of `run`; HAIC_HEALTH_BOOT_ID = boot id; HAIC_HEALTH_TG_UPDATES =
+# file with a Telegram getUpdates answer (alerts-chats).
 test_mode=0
 if [ "$(id -u)" -ne 0 ] && [ -n "${HAIC_HEALTH_STATE_DIR:-}" ]; then
     test_mode=1
@@ -411,35 +429,105 @@ json_escape() {
     sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/ /g' | awk 'BEGIN { ORS = "" } NR > 1 { print "\\n" } { print }'
 }
 
-send() { # <title> <priority 1-5> <tags> ; body on stdin
-    local title=$1 prio=$2 tags=$3 body ntfy token discord rc=0
+html_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+route() { # <ntfy|discord> – all (default), alerts, reports, off
+    local r
+    r=$(conf_get "ROUTE_${1^^}")
+    echo "${r:-all}"
+}
+
+wants() { # <route> <class alert|report|test>
+    case "$1" in
+        all) true ;;
+        alerts) [ "$2" != report ] ;;
+        reports) [ "$2" != alert ] ;;
+        *) false ;;
+    esac
+}
+
+# curl with the URL (and headers) from a pipe, never on the command line
+post() { # <curl config lines> ; body on stdin
+    curl -fsS --max-time 20 -o /dev/null -K <(printf '%s\n' "$1") --data-binary @-
+}
+
+telegram_send() { # <chat> <silent true|false> <title> <body>
+    local json
+    json=$(printf '{"chat_id": "%s", "text": "<b>%s</b>\\n%s", "parse_mode": "HTML", "disable_notification": %s, "link_preview_options": {"is_disabled": true}}' \
+        "$1" "$(printf '%s' "$3" | html_escape | json_escape)" \
+        "$(printf '%s' "$4" | head -c 3500 | html_escape | json_escape)" "$2")
+    if [ "$test_mode" = 1 ]; then
+        printf '=== telegram json\n%s\n' "$json"
+        return 0
+    fi
+    printf '%s' "$json" | post "url = \"$TG_API/bot$(conf_get TELEGRAM_TOKEN)/sendMessage\"
+header = \"Content-Type: application/json\""
+}
+
+send() { # <class alert|report|test> <title> <priority 1-5> <tags> ; body on stdin
+    local class=$1 title=$2 prio=$3 tags=$4 body ntfy token discord tg alerts_chat reports_chat rc=0
     body=$(cat)
     ntfy=$(conf_get NTFY_URL)
     token=$(conf_get NTFY_TOKEN)
     discord=$(conf_get DISCORD_WEBHOOK)
+    tg=$(conf_get TELEGRAM_TOKEN)
+    alerts_chat=$(conf_get TELEGRAM_ALERTS_CHAT)
+    reports_chat=$(conf_get TELEGRAM_REPORTS_CHAT)
+    [ "$class" != report ] || [ "$prio" -le 2 ] || prio=2
     if [ "$test_mode" = 1 ]; then
-        printf '=== %s [prio %s, tags %s]\n%s\n' "$title" "$prio" "$tags" "$body"
-        [ -z "$discord" ] || printf '=== discord json\n{"username": "haic", "content": "**%s**\\n%s"}\n' \
-            "$(printf '%s' "$title" | json_escape)" "$(printf '%s' "$body" | head -c 1800 | json_escape)"
-        return 0
+        printf '=== %s: %s [prio %s, tags %s]\n%s\n' "$class" "$title" "$prio" "$tags" "$body"
     fi
-    if [ -n "$ntfy" ]; then
-        local auth=()
-        [ -z "$token" ] || auth=(-H "Authorization: Bearer $token")
-        printf '%s' "$body" | curl -fsS --max-time 20 -o /dev/null "${auth[@]}" \
-            -H "Title: $title" -H "Priority: $prio" -H "Tags: $tags" --data-binary @- "$ntfy" \
-            || { echo "ntfy: sending failed" >&2; rc=1; }
+    if [ -n "$ntfy" ] && wants "$(route ntfy)" "$class"; then
+        if [ "$test_mode" = 1 ]; then
+            echo "=== ntfy"
+        else
+            printf '%s' "$body" | post "url = \"$ntfy\"
+header = \"Title: $(tr -d '"\\' <<<"$title")\"
+header = \"Priority: $prio\"
+header = \"Tags: $tags\"${token:+
+header = \"Authorization: Bearer $token\"}" || { echo "ntfy: sending failed" >&2; rc=1; }
+        fi
     fi
-    if [ -n "$discord" ]; then
-        printf '{"username": "haic", "content": "**%s**\\n%s"}' \
+    if [ -n "$discord" ] && wants "$(route discord)" "$class"; then
+        local json
+        # flags 4096 = SUPPRESS_NOTIFICATIONS (a silent message)
+        json=$(printf '{"username": "haic", "content": "**%s**\\n%s"%s}' \
             "$(printf '%s' "$title" | json_escape)" "$(printf '%s' "$body" | head -c 1800 | json_escape)" \
-            | curl -fsS --max-time 20 -o /dev/null -H 'Content-Type: application/json' --data-binary @- "$discord" \
-            || { echo "discord: sending failed" >&2; rc=1; }
+            "$([ "$class" = report ] && echo ', "flags": 4096')")
+        if [ "$test_mode" = 1 ]; then
+            printf '=== discord json\n%s\n' "$json"
+        else
+            printf '%s' "$json" | post "url = \"$discord\"
+header = \"Content-Type: application/json\"" || { echo "discord: sending failed" >&2; rc=1; }
+        fi
+    fi
+    if [ -n "$tg" ] && [ -n "$alerts_chat" ]; then
+        case "$class" in
+            alert) telegram_send "$alerts_chat" false "$title" "$body" || { echo "telegram: sending failed" >&2; rc=1; } ;;
+            report)
+                if [ -n "$reports_chat" ]; then
+                    telegram_send "$reports_chat" false "$title" "$body"
+                else
+                    telegram_send "$alerts_chat" true "$title" "$body"
+                fi || { echo "telegram: sending failed" >&2; rc=1; } ;;
+            test)
+                telegram_send "$alerts_chat" false "$title (alerts)" "$body" || { echo "telegram: sending failed" >&2; rc=1; }
+                if [ -n "$reports_chat" ]; then
+                    telegram_send "$reports_chat" false "$title (reports)" "$body" || { echo "telegram: sending failed" >&2; rc=1; }
+                fi ;;
+        esac
     fi
     return $rc
 }
 
-have_channels() { [ -n "$(conf_get NTFY_URL)$(conf_get DISCORD_WEBHOOK)" ]; }
+# a channel is configured (keeps the timer), active = it sends something
+configured() { [ -n "$(conf_get NTFY_URL)$(conf_get DISCORD_WEBHOOK)$(conf_get TELEGRAM_TOKEN)" ]; }
+
+have_channels() {
+    { [ -n "$(conf_get NTFY_URL)" ] && [ "$(route ntfy)" != off ]; } ||
+    { [ -n "$(conf_get DISCORD_WEBHOOK)" ] && [ "$(route discord)" != off ]; } ||
+    { [ -n "$(conf_get TELEGRAM_TOKEN)" ] && [ -n "$(conf_get TELEGRAM_ALERTS_CHAT)" ]; }
+}
 
 # On a monitored server (haic-agent): the checks as metrics for node-exporter's
 # textfile collector – haic_health_status{check} 0 ok / 1 warn / 2 crit.
@@ -501,11 +589,41 @@ cmd_run() {
         if [ -n "$resolved" ]; then
             body+=$(awk -F'\t' '{ printf "✅ %s resolved\n", $2 }' <<<"$resolved")$'\n'
         fi
-        printf '%s' "$body" | send "$title" "$prio" "$tags" || true
+        # a new or worse problem is an alert; only resolved ones are a report
+        printf '%s' "$body" | send "$([ -n "$new" ] && echo alert || echo report)" "$title" "$prio" "$tags" || true
     fi
     mv "$current" "$prev"
     chmod 600 "$prev"
+    send_info "$host"
     echo "problems: $(grep -c . "$prev" || true), new/changed: $(grep -c . <<<"$new" || true), resolved: $(grep -c . <<<"$resolved" || true)"
+}
+
+# Info (a report): haic actions since the last run, and a reboot.
+send_info() { # <host>
+    local now since boot prev_boot body="" acts
+    now=$(date +%s)
+    since=$(cat "$STATE_DIR/info_since" 2>/dev/null || true)
+    if [ "$test_mode" = 1 ]; then boot=${HAIC_HEALTH_BOOT_ID:-test}; else boot=$(cat /proc/sys/kernel/random/boot_id); fi
+    prev_boot=$(cat "$STATE_DIR/boot_id" 2>/dev/null || true)
+    if [ -n "$prev_boot" ] && [ "$prev_boot" != "$boot" ]; then
+        body+="🔄 server rebooted – up since $(uptime -s 2>/dev/null || echo '?'), kernel $(uname -r)"$'\n'
+    fi
+    if [[ $since =~ ^[0-9]+$ ]]; then
+        if [ "$test_mode" = 1 ]; then
+            acts=$(cat "${HAIC_HEALTH_ACTIONS:-/dev/null}")
+        else
+            acts=$(journalctl -q -t haic --since "@$since" --until "@$now" --no-pager -o short-iso 2>/dev/null || true)
+        fi
+        acts=$(grep -v '^-- ' <<<"$acts" \
+            | sed -E -e 's/^[0-9-]+T([0-9]{2}:[0-9]{2})[^ ]* [^ ]+ [^:]+: /\1 /' -e 's/ \(by [^)]*\)$//' \
+                     -e 's/\<([0-9a-f]{7})[0-9a-f]{33}\>/\1/g' | grep . || true)
+        [ -z "$acts" ] || body+=$(tail -n 20 <<<"$acts" | sed 's/^/• /')$'\n'
+    fi
+    if [ -n "$body" ] && have_channels; then
+        printf '%s' "$body" | send report "haic $host: info" 2 information_source || true
+    fi
+    echo "$now" > "$STATE_DIR/info_since"
+    echo "$boot" > "$STATE_DIR/boot_id"
 }
 
 group_line() { # <check prefix> <label> <text when all ok> ; checks on stdin
@@ -614,7 +732,7 @@ cmd_summary() {
     if [ "$crit" -gt 0 ]; then status="$crit crit, $warn warn"; prio=3; tags=clipboard,rotating_light
     elif [ "$warn" -gt 0 ]; then status="$warn warn"; prio=2; tags=clipboard,warning
     else status="all ok"; prio=2; tags=clipboard,white_check_mark; fi
-    summary_text <<<"$checks" | send "haic $host: daily summary – $status" "$prio" "$tags"
+    summary_text <<<"$checks" | send report "haic $host: daily summary – $status" "$prio" "$tags"
     echo "summary sent"
 }
 
@@ -670,8 +788,17 @@ remove_timer() {
 }
 
 cmd_alerts_status() {
-    echo "ntfy=$(mask "$(conf_get NTFY_URL)")$([ -n "$(conf_get NTFY_TOKEN)" ] && echo ' (token set)')"
-    echo "discord=$(mask "$(conf_get DISCORD_WEBHOOK)")"
+    echo "ntfy=$(mask "$(conf_get NTFY_URL)")$([ -n "$(conf_get NTFY_TOKEN)" ] && echo ' (token set)')$([ -n "$(conf_get NTFY_URL)" ] && echo " route=$(route ntfy)")"
+    echo "discord=$(mask "$(conf_get DISCORD_WEBHOOK)")$([ -n "$(conf_get DISCORD_WEBHOOK)" ] && echo " route=$(route discord)")"
+    local tg ac rc
+    tg=$(conf_get TELEGRAM_TOKEN)
+    ac=$(conf_get TELEGRAM_ALERTS_CHAT)
+    rc=$(conf_get TELEGRAM_REPORTS_CHAT)
+    echo "telegram=$([ -n "$tg" ] && echo "bot ${tg%%:*} (token set)" || echo -)"
+    if [ -n "$tg" ]; then
+        echo "telegram.alerts_chat=${ac:-- (none – nothing is sent; alerts-chats lists the chats)}"
+        echo "telegram.reports_chat=${rc:-- (reports go silently to the alerts chat)}"
+    fi
     echo "timer=$( [ "$test_mode" = 1 ] && echo test || systemctl is-active haic-health.timer 2>/dev/null || true)"
     local st
     st=$(conf_get SUMMARY_TIME)
@@ -694,20 +821,79 @@ cmd_alerts_set() {
             [[ $url =~ $DISCORD_RE ]] || die "invalid Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>)"
             audit "haic-health alerts-set discord (url hidden)"
             conf_set DISCORD_WEBHOOK "$url" ;;
-        *) die "channel must be ntfy or discord" ;;
+        telegram)
+            [ $# -eq 2 ] || die "usage: haic-health alerts-set telegram <bot-token>"
+            [[ $url =~ $TG_TOKEN_RE ]] || die "invalid Telegram bot token (<digits>:<secret> from @BotFather)"
+            if [ "$test_mode" = 0 ]; then
+                curl -fsS --max-time 20 -o /dev/null -K <(printf 'url = "%s/bot%s/getMe"\n' "$TG_API" "$url") \
+                    || fail "Telegram does not accept the bot token (getMe failed)"
+            fi
+            audit "haic-health alerts-set telegram (token hidden)"
+            conf_set TELEGRAM_TOKEN "$url" ;;
+        telegram-chat)
+            [ $# -eq 3 ] || die "usage: haic-health alerts-set telegram-chat alerts|reports <chat-id>|-"
+            local kind=$url chat=$token
+            case "$kind" in alerts|reports) ;; *) die "telegram-chat: alerts or reports" ;; esac
+            [ "$chat" = - ] || [[ $chat =~ $TG_CHAT_RE ]] || die "invalid Telegram chat id (-100…, a number or @channel)"
+            [ -n "$(conf_get TELEGRAM_TOKEN)" ] || fail "set the bot token first (alerts-set telegram <bot-token>)"
+            [ "$chat" != - ] || [ "$kind" = reports ] || die "the alerts chat cannot be removed (alerts-remove telegram)"
+            audit "haic-health alerts-set telegram-chat $kind $chat"
+            conf_set "TELEGRAM_${kind^^}_CHAT" "$([ "$chat" = - ] || echo "$chat")" ;;
+        *) die "channel must be ntfy, discord, telegram or telegram-chat" ;;
     esac
     install_timer
     cmd_alerts_status
 }
 
+cmd_alerts_route() {
+    [ $# -eq 2 ] || die "usage: haic-health alerts-route ntfy|discord all|alerts|reports|off"
+    case "$1" in ntfy|discord) ;; *) die "route: ntfy or discord (Telegram is routed by its chats)" ;; esac
+    case "$2" in all|alerts|reports|off) ;; *) die "route: all, alerts, reports or off" ;; esac
+    audit "haic-health alerts-route $1 $2"
+    conf_set "ROUTE_${1^^}" "$([ "$2" = all ] || echo "$2")"
+    cmd_alerts_status
+}
+
+# Chats the bot has seen in the last 24 h (Telegram keeps updates that long):
+# add the bot to a group / channel, post a message there, then run this.
+cmd_alerts_chats() {
+    [ $# -eq 0 ] || die "usage: haic-health alerts-chats"
+    local tg updates
+    tg=$(conf_get TELEGRAM_TOKEN)
+    [ -n "$tg" ] || fail "no Telegram bot token (alerts-set telegram <bot-token>)"
+    if [ "$test_mode" = 1 ]; then
+        updates=$(cat "${HAIC_HEALTH_TG_UPDATES:-/dev/null}")
+    else
+        updates=$(curl -fsS --max-time 20 -K <(printf 'url = "%s/bot%s/getUpdates"\n' "$TG_API" "$tg")) \
+            || fail "getUpdates failed"
+    fi
+    perl -CS -MJSON::PP -e '
+        my $d = eval { JSON::PP->new->decode(join "", <STDIN>) } or die "haic-health: invalid answer from Telegram\n";
+        my %seen;
+        for my $u (@{ $d->{result} || [] }) {
+            for my $k (qw(message edited_message channel_post my_chat_member chat_member)) {
+                my $c = $u->{$k} && $u->{$k}{chat} or next;
+                next if $seen{$c->{id}}++;
+                my $t = $c->{title} // join(" ", grep defined, $c->{first_name}, $c->{last_name}) // "";
+                $t =~ s/[^\w .,:()&+-]//g;
+                printf "chat=%s\t%s\t%s\n", $c->{id}, $c->{type}, $t;
+            }
+        }
+        print "chats=none – add the bot to the group/channel, post a message there, run again\n" unless %seen;
+    ' <<<"$updates"
+}
+
 cmd_alerts_remove() {
-    [ $# -eq 1 ] || die "usage: haic-health alerts-remove ntfy|discord"
+    [ $# -eq 1 ] || die "usage: haic-health alerts-remove ntfy|discord|telegram"
     case "$1" in
-        ntfy) audit "haic-health alerts-remove ntfy"; conf_set NTFY_URL ""; conf_set NTFY_TOKEN "" ;;
-        discord) audit "haic-health alerts-remove discord"; conf_set DISCORD_WEBHOOK "" ;;
-        *) die "channel must be ntfy or discord" ;;
+        ntfy) audit "haic-health alerts-remove ntfy"; conf_set NTFY_URL ""; conf_set NTFY_TOKEN ""; conf_set ROUTE_NTFY "" ;;
+        discord) audit "haic-health alerts-remove discord"; conf_set DISCORD_WEBHOOK ""; conf_set ROUTE_DISCORD "" ;;
+        telegram)
+            audit "haic-health alerts-remove telegram"
+            conf_set TELEGRAM_TOKEN ""; conf_set TELEGRAM_ALERTS_CHAT ""; conf_set TELEGRAM_REPORTS_CHAT "" ;;
+        *) die "channel must be ntfy, discord or telegram" ;;
     esac
-    if ! have_channels; then
+    if ! configured; then
         remove_timer
         [ -z "$(conf_get SUMMARY_TIME)" ] || cmd_alerts_summary off >/dev/null
     fi
@@ -720,11 +906,11 @@ cmd_alerts_test() {
     host=$(hostname -f 2>/dev/null || hostname)
     printf 'Test message – alerts from %s reach this channel.\nCurrent problems: %s\n' "$host" \
         "$(grep -c . "$STATE_DIR/problems" 2>/dev/null || echo 0)" \
-        | send "haic $host: test" 3 bell
+        | send test "haic $host: test" 3 bell
     echo "test message sent"
 }
 
-[ $# -ge 1 ] || die "usage: haic-health check|run|summary|alerts-status|alerts-set|alerts-remove|alerts-test|alerts-summary"
+[ $# -ge 1 ] || die "usage: haic-health check|run|summary|alerts-status|alerts-set|alerts-route|alerts-chats|alerts-remove|alerts-test|alerts-summary"
 action=$1
 shift
 case "$action" in
@@ -733,6 +919,8 @@ case "$action" in
     alerts-status) [ $# -eq 0 ] || die "usage: haic-health alerts-status"; cmd_alerts_status ;;
     alerts-set)    cmd_alerts_set "$@" ;;
     alerts-remove) cmd_alerts_remove "$@" ;;
+    alerts-route)  cmd_alerts_route "$@" ;;
+    alerts-chats)  cmd_alerts_chats "$@" ;;
     alerts-test)   [ $# -eq 0 ] || die "usage: haic-health alerts-test"; cmd_alerts_test ;;
     alerts-summary) cmd_alerts_summary "$@" ;;
     summary)       [ $# -eq 0 ] || die "usage: haic-health summary"; cmd_summary ;;
