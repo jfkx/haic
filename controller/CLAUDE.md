@@ -172,7 +172,12 @@ otherwise go unread in /var/mail/root.
   `nginx -t`, PHP-FPM `php-fpm<version> -t`, bind9 `named-checkconf` /
   `named-checkzone`. MariaDB: destructive operations (`DROP`, `DELETE`,
   `TRUNCATE`) only after explicit confirmation.
-- Prefer `reload` over `restart`.
+- Restart or reload a service with `service_restart <server> <service>
+  [mode]` (nginx, named, mariadb, phpX.Y-fpm) when the user asks for it.
+  Prefer `mode=reload` (graceful – new config, fresh PHP workers and
+  OPcache); `restart` for a hung or failed service, after a library update,
+  or when reload did not help. The config test runs first and stops it.
+  Other services (ssh, postfix, docker, …) are not haic's.
 - Firewall only via `firewall_allow` / `firewall_remove` (http, https, dns).
   Open a port only after the service is configured.
 - Irreversible or risky actions (deleting data, restarting production

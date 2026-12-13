@@ -21,7 +21,7 @@ BASE_INSTRUCTIONS = """\
 Management of webhosting servers (nginx, PHP-FPM, bind9, MariaDB, certbot) on Debian 13.
 Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
-Write tools: helpers_update, package_install, auto_updates_set, housekeeping_setup, server_reboot, firewall_*, dns_setup, dns_zone_add/delete,
+Write tools: helpers_update, package_install, auto_updates_set, housekeeping_setup, server_reboot, service_restart, firewall_*, dns_setup, dns_zone_add/delete,
 dns_zone_dnssec, dns_record_add/delete, dns_secondary_setup/add/delete, cert_setup/link/issue/delete, web_setup,
 site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
@@ -254,6 +254,29 @@ async def package_install(server: str, packages: list[str]) -> str:
     if not packages:
         raise ToolError("no packages given")
     return _text(await _helper(server, "haic-pkg", "install", *packages, timeout=900))
+
+
+@write_tool(WRITE)
+async def service_restart(server: str, service: str, mode: str = "restart") -> str:
+    """Restart or reload a service (nginx, named, mariadb, phpX.Y-fpm, e.g.
+    php8.4-fpm) – when the user asks for it, or after asking (e.g. a service
+    haic-health lists under "restart" after a library update). The
+    configuration is tested first; if the test fails nothing happens.
+    mode="reload" is graceful (running requests finish; new config, fresh
+    PHP workers and OPcache) – enough for nginx and php-fpm in most cases.
+    mode="restart" stops and starts the service (a few seconds of
+    interruption; for mariadb all connections drop) – for a hung or failed
+    service, after a library update, or when reload did not help. On failure
+    the service status with its last log lines is returned."""
+    if mode not in ("restart", "reload"):
+        raise ToolError("mode must be restart or reload")
+    res = await _helper(server, "haic-service", mode, service, timeout=180)
+    if res.ok:
+        return _text(res)
+    if res.rc == 2:
+        raise _error(res)
+    status = await _helper(server, "haic-service", "status", service)
+    raise ToolError(f"{mode} of {service} failed: {_error(res)}\n\n{status.stdout}")
 
 
 @mcp.tool(annotations=READ_ONLY)
