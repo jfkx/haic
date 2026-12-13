@@ -25,7 +25,7 @@ Write tools: helpers_update, package_install, auto_updates_set, housekeeping_set
 dns_zone_dnssec, dns_record_add/delete, dns_secondary_setup/add/delete, cert_setup/link/issue/delete, web_setup,
 site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
-guard_setup/unban, account_create/delete, alerts_set/remove/test/summary,
+guard_setup/unban, account_create/delete, alerts_set/route/telegram_chat/remove/test/summary,
 backup_setup/run/restore/disable, backup_server_setup, backup_link,
 backup_server_client_delete, backup_server_remove,
 monitoring_setup/link/unlink/admin_reset/remove, logs_setup/link/unlink;
@@ -948,28 +948,69 @@ async def health_check(server: str | None = None, verbose: bool = False) -> dict
 
 @mcp.tool(annotations=READ_ONLY)
 async def alerts_status(server: str) -> str:
-    """Alert channels of a server (ntfy / Discord, masked), whether the hourly
-    health timer runs, and how many problems it currently knows about."""
+    """Alert channels of a server (masked), their routes, the Telegram chats,
+    hourly timer, daily summary, known problems."""
     return _text(await _helper(server, "haic-health", "alerts-status"))
 
 
 @write_tool(WRITE)
-async def alerts_set(server: str, channel: str, url: str, token: str | None = None) -> str:
+async def alerts_set(server: str, channel: str, url: str | None = None, token: str | None = None) -> str:
     """Configure an alert channel on a server and start the hourly health
     timer: channel "ntfy" (url = https://<ntfy server>/<topic>, token =
-    optional access token tk_… for a protected topic) or "discord" (url =
-    the channel's webhook URL). The timer runs the health check and notifies
-    only about changes (new problem, other severity, resolved). url and token
-    are secrets: stored root-only on the server, masked in all output and in
-    the audit log – never repeat them back to the user."""
-    args = ["alerts-set", channel, url] + ([token] if token else [])
+    optional access token tk_… for a protected topic), "discord" (url = the
+    channel's webhook URL) or "telegram" (token = the bot token from
+    @BotFather; then alerts_chats and alerts_telegram_chat). The timer runs
+    the health check and notifies only about changes. Two kinds of messages:
+    alerts (a new or worse problem) and reports (daily summary, resolved
+    problems, info: haic actions and reboots since the last run). url and
+    token are secrets: stored root-only on the server, masked in all output
+    and in the audit log – never repeat them back to the user."""
+    if channel in ("ntfy", "discord"):
+        if not url:
+            raise ToolError(f"{channel} needs url")
+        args = ["alerts-set", channel, url] + ([token] if token else [])
+    elif channel == "telegram":
+        if not token or url:
+            raise ToolError("telegram needs token (the bot token) and no url")
+        args = ["alerts-set", "telegram", token]
+    else:
+        raise ToolError("channel must be ntfy, discord or telegram")
     return _text(await _helper(server, "haic-health", *args))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def alerts_chats(server: str) -> str:
+    """Telegram chats the alert bot has seen in the last 24 hours (chat id,
+    type, title). The user adds the bot to a group (or as an admin to a
+    channel) and posts a message there first; then pick the ids for
+    alerts_telegram_chat."""
+    return _text(await _helper(server, "haic-health", "alerts-chats"))
+
+
+@write_tool(WRITE)
+async def alerts_telegram_chat(server: str, kind: str, chat: str) -> str:
+    """Set the Telegram chat for kind "alerts" (new or worse problems – with
+    sound) or "reports" (daily summary, resolved problems, info – the user
+    mutes this chat in Telegram). chat: id from alerts_chats (-100…) or
+    @channelname; "-" removes the reports chat – reports then go to the
+    alerts chat as silent messages. Nothing is sent to Telegram without an
+    alerts chat."""
+    return _text(await _helper(server, "haic-health", "alerts-set", "telegram-chat", kind, chat))
+
+
+@write_tool(WRITE)
+async def alerts_route(server: str, channel: str, route: str) -> str:
+    """Which messages an ntfy or Discord channel gets: "all" (default),
+    "alerts", "reports" or "off" (stays configured, sends nothing – e.g. a
+    dormant Discord webhook). Reports go to ntfy with low priority and to
+    Discord as silent messages. Telegram is routed by its two chats."""
+    return _text(await _helper(server, "haic-health", "alerts-route", channel, route))
 
 
 @write_tool(WRITE)
 async def alerts_remove(server: str, channel: str) -> str:
-    """Remove an alert channel (ntfy or discord); with no channel left the
-    hourly timer is stopped."""
+    """Remove an alert channel (ntfy, discord or telegram – the bot token and
+    both chats); with no channel left the hourly timer is stopped."""
     return _text(await _helper(server, "haic-health", "alerts-remove", channel))
 
 

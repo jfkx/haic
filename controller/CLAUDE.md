@@ -14,11 +14,23 @@ delegation, database dumps, fail2ban, helpers version. Problems first
 (`crit` before `warn`). Run it when the user asks how things are, before
 larger changes, and after them. Explain problems with the fix (which tool).
 
-Alerts: `alerts_set` (ntfy topic URL / Discord webhook) on each server starts
-an hourly timer there that notifies only about changes (new problem, other
-severity, resolved) – independent of this controller. The URLs and tokens
-are secrets: never repeat them, never write them into the notes;
-`alerts_status` shows them masked, `alerts_test` sends a test message.
+Alerts: `alerts_set` (ntfy topic URL / Discord webhook / Telegram bot token)
+on each server starts an hourly timer there that notifies only about changes
+– independent of this controller. Two kinds of messages: **alerts** (a new or
+worse problem, warn or crit – meant to make a sound) and **reports** (daily
+summary, resolved problems, and info: haic actions such as a service reload
+and reboots since the last hourly run – meant to be quiet).
+- Telegram: one bot, two chats. The user creates the bot (@BotFather) and
+  two groups (e.g. "haic alerts", "haic reports" – the latter muted in
+  Telegram), adds the bot and posts a message in each; then `alerts_set
+  telegram token=…`, `alerts_chats` lists the chat ids, `alerts_telegram_chat
+  alerts|reports <id>`. Without a reports chat, reports go silently to the
+  alerts chat.
+- ntfy / Discord: `alerts_route` all | alerts | reports | off (off = kept
+  configured but dormant). Reports: low priority (ntfy), silent (Discord).
+- The URLs and tokens are secrets: never repeat them, never write them into
+  the notes; `alerts_status` shows them masked, `alerts_test` sends a test
+  message to every active channel (both Telegram chats).
 `alerts_summary` sends a daily report (also when all is fine) at a set time –
 including failed sudo attempts and root's mail (subjects), which would
 otherwise go unread in /var/mail/root.
