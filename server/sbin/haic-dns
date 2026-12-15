@@ -812,9 +812,26 @@ cmd_zone_dnssec_status() {
         echo "ds_record=$(dnssec-dsfromkey -2 "$f" 2>/dev/null | sed 's/[[:space:]]\{1,\}/ /g')"
     done
     if [ -n "$ds" ] && [ "$ds" != "?" ]; then
-        echo "validation=$(delv +time=5 @"${RESOLVERS[0]}" "$zone" SOA 2>&1 | head -n 1 | sed 's/^; //')"
+        echo "validation=$(validation "$zone")"
     fi
     echo "signature_expires=$(dig +dnssec +norec @127.0.0.1 "$zone" SOA | awk '$4 == "RRSIG" && $5 == "SOA" { print $9; exit }')"
+}
+
+# Does the zone validate from the root down? delv validates itself (built-in
+# root trust anchor) with records from a public resolver. delv has no +time
+# option – timeout(1) limits it. A second resolver keeps one that is down or
+# slow from looking like a broken chain.
+validation() { # <zone>
+    local r v first=""
+    for r in "${RESOLVERS[@]}"; do
+        v=$(timeout 15 delv @"$r" "$1" SOA 2>&1 | head -n 1 | sed -E 's/^;{1,2} //' || true)
+        if [ "$v" = "fully validated" ]; then
+            echo "$v"
+            return 0
+        fi
+        [ -n "$first" ] || first="${v:-no answer from $r}"
+    done
+    echo "$first"
 }
 
 # Hourly (haic-dns-dnssec.timer): tells bind when the parent's DS appeared or
