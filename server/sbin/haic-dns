@@ -351,6 +351,24 @@ key_ds_state() { # <zone> <key id> – bind's view of the DS (hidden, rumoured, 
         | awk -v k="$2" '/^key: / { cur = ($2 == k) } cur && $1 == "-" && $2 == "ds:" { print $3; exit }'
 }
 
+# What bind was last told about the DS of a key (published, withdrawn or
+# empty): the later of DSPublish / DSRemoved in the key's state file. Telling
+# it again would reset that time, and bind waits from it (parent propagation
+# + DS TTL) before the DS counts as omnipresent – an hourly "published"
+# kept the key in rumoured for ever.
+ds_told() { # <zone> <key id>
+    local f pub rem
+    for f in "$DNSSEC_KEYS/K$1."+*+"$(printf '%05d' "$2")".state; do
+        [ -e "$f" ] && break
+    done
+    [ -e "$f" ] || return 0
+    pub=$(sed -n 's/^DSPublish: \([0-9]\{14\}\).*/\1/p' "$f")
+    rem=$(sed -n 's/^DSRemoved: \([0-9]\{14\}\).*/\1/p' "$f")
+    if [ -n "$pub" ] && [[ ${rem:-0} < $pub ]]; then echo published
+    elif [ -n "$rem" ]; then echo withdrawn
+    fi
+}
+
 parent_ds_tags() { # <zone> – key tags of the DS at the parent; "?" if unknown
     # +cd: a bogus zone must still show its DS; only NOERROR counts (a
     # SERVFAIL must never look like "no DS"), and both resolvers must agree.
@@ -845,7 +863,7 @@ cmd_dnssec_sync() {
     [ -d "$DNSSEC_KEYS" ] || return 0
     lock
     backup_keys
-    local f zone policy ds k state
+    local f zone policy ds k state told
     for f in "$CONFDIR"/zones.d/*.conf; do
         [ -e "$f" ] || continue
         zone=$(basename "$f" .conf)
@@ -855,11 +873,12 @@ cmd_dnssec_sync() {
         [ "$ds" != "?" ] || continue
         for k in $(key_ids "$zone"); do
             state=$(key_ds_state "$zone" "$k")
+            told=$(ds_told "$zone" "$k")
             if grep -qwx "$k" <<<"$(tr ' ' '\n' <<<"$ds")"; then
-                if [ "$state" = hidden ] || [ "$state" = rumoured ]; then
+                if { [ "$state" = hidden ] || [ "$state" = rumoured ]; } && [ "$told" != published ]; then
                     rndc dnssec -checkds -key "$k" published "$zone" >/dev/null && audit "haic-dns dnssec-sync $zone key $k: DS published at the parent"
                 fi
-            elif [ "$state" = omnipresent ] || [ "$state" = unretentive ]; then
+            elif { [ "$state" = omnipresent ] || [ "$state" = unretentive ]; } && [ "$told" != withdrawn ]; then
                 rndc dnssec -checkds -key "$k" withdrawn "$zone" >/dev/null && audit "haic-dns dnssec-sync $zone key $k: DS withdrawn at the parent"
             fi
         done
