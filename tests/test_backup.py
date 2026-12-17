@@ -213,3 +213,35 @@ def test_dns_secondary_setup_hands_over_only_ciphertext(monkeypatch, tmp_path):
     assert calls[3][2] == ("secondary-setup", "192.0.2.53", "--internal", "10.0.0.0/8", "--port", "1053")
     assert "XFRKEY" not in (tmp_path / "audit.jsonl").read_text()
     audit._logger = None
+
+
+def run_issues(text):
+    fn = subprocess.run(["sed", "-n", "/^run_issues() {/,/^}/p", str(B)], capture_output=True, text=True).stdout
+    assert fn
+    res = subprocess.run(["bash", "-c", f"set -euo pipefail; {fn}\nrun_issues"], input=text,
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    return res.stdout.splitlines()
+
+
+def test_run_issues():
+    out = "\n".join([
+        '{"message_type":"status","percent_done":0.5}',
+        '{"message_type":"error","error":{"message":"open /srv/www/x/web/a.php: permission\\ndenied"},'
+        '"during":"archival","item":"/srv/www/x/web/a.php"}',
+        "Load(<index/73462d94db>, 0, 0) returned error, retrying after 1.2s: unexpected HTTP response (500)",
+        '{"message_type":"summary","snapshot_id":"e7c20704aa"}',
+        "",
+        "not json {",
+        '{"message_type":"error","error":"plain string error","item":"/var/lib/haic/y"}',
+    ])
+    assert run_issues(out) == [
+        "unreadable: /srv/www/x/web/a.php – open /srv/www/x/web/a.php: permission denied",
+        "Load(<index/73462d94db>, 0, 0) returned error, retrying after 1.2s: unexpected HTTP response (500)",
+        "not json {",
+        "unreadable: /var/lib/haic/y – plain string error",
+    ]
+
+
+def test_run_issues_clean_run():
+    assert run_issues('{"message_type":"status"}\n{"message_type":"summary"}\n') == []
