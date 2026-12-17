@@ -85,14 +85,29 @@ here, directly on the repository directory, with the official restic image.
 The container runs the `restic` command itself. Use the same restic version
 as the haic servers (Debian 13: 0.18.0).
 
+**Run restic as the owner of the repository files, never as root.** restic
+working directly on a repository directory writes its files read-only for
+their owner (mode 0400). The official restic image runs as root, so a
+prune or check would leave files `root:root 0400` (a new index after every
+prune, lock files during a check) that rest-server cannot read. The next
+backup then fails with `500 Internal Server Error` on that file, again
+after every prune. Find the owner rest-server uses, and pass it to every
+`docker run` below as `--user`:
+
 ```sh
-# RESTIC_PASSWORD of the haic server (from its /etc/haic/backup.conf):
-install -m 600 /dev/null /root/restic-owl.pass && $EDITOR /root/restic-owl.pass
+stat -c '%u:%g' /backup/restic/owl      # e.g. 1000:1000 – the REST_UID:REST_GID below
+```
+
+```sh
+# RESTIC_PASSWORD of the haic server (from its /etc/haic/backup.conf),
+# readable by that user only:
+install -d -m 700 -o REST_UID -g REST_GID /etc/restic
+install -m 400 -o REST_UID -g REST_GID /dev/null /etc/restic/owl.pass && $EDITOR /etc/restic/owl.pass
 
 # try it by hand
-docker run --rm -v /backup/restic:/data -v /root/restic-owl.pass:/pass:ro \
+docker run --rm --user REST_UID:REST_GID -v /backup/restic:/data -v /etc/restic/owl.pass:/pass:ro \
   -e RESTIC_REPOSITORY=/data/owl/haic -e RESTIC_PASSWORD_FILE=/pass \
-  restic/restic:0.18.0 snapshots
+  restic/restic:0.18.0 --no-cache snapshots
 ```
 
 Daily retention and a weekly check as systemd units on the backup host. The
@@ -105,7 +120,7 @@ of the haic servers (03:45 by default):
 Description=restic retention of the owl repository
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/docker run --rm -v /backup/restic:/data -v /root/restic-owl.pass:/pass:ro \
+ExecStart=/usr/bin/docker run --rm --user REST_UID:REST_GID -v /backup/restic:/data -v /etc/restic/owl.pass:/pass:ro \
   -e RESTIC_REPOSITORY=/data/owl/haic -e RESTIC_PASSWORD_FILE=/pass \
   restic/restic:0.18.0 --no-cache forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
 ```
@@ -124,7 +139,7 @@ WantedBy=timers.target
 Description=restic check of the owl repository
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/docker run --rm -v /backup/restic:/data -v /root/restic-owl.pass:/pass:ro \
+ExecStart=/usr/bin/docker run --rm --user REST_UID:REST_GID -v /backup/restic:/data -v /etc/restic/owl.pass:/pass:ro \
   -e RESTIC_REPOSITORY=/data/owl/haic -e RESTIC_PASSWORD_FILE=/pass \
   restic/restic:0.18.0 --no-cache check --read-data-subset=5%%
 ```
@@ -141,11 +156,13 @@ WantedBy=timers.target
 systemctl daemon-reload
 systemctl enable --now restic-owl-prune.timer restic-owl-check.timer
 systemctl start restic-owl-prune.service && journalctl -u restic-owl-prune.service -n 20
+find /backup/restic/owl ! -user REST_UID     # must print nothing
 ```
 
-Prune rewrites files in the repository. If rest-server does not run as
-root (the official image does), add `--user <uid>:<gid>` of rest-server to
-`docker run`, so rest-server can still read them.
+**Already hit by root-owned files** (backups fail with a 500 on an
+`index/…`, `locks/…` or `snapshots/…` file): add `--user` to the units as
+above, then `chown -R REST_UID:REST_GID /backup/restic/owl` once. haic-health
+on the haic server reports a failed backup run right away (warn).
 
 For a second haic server, repeat with its user and password file. The
 append-only guarantee holds only as long as nobody on the haic servers can

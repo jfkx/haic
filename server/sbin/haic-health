@@ -20,7 +20,8 @@
 # Only what the server actually uses is checked (installed services,
 # existing certificates, sites, zones, databases).
 #
-# Off-site backup (haic-backup): last snapshot >36 h warn / >72 h crit; on a
+# Off-site backup (haic-backup): last snapshot >36 h warn / >72 h crit, a
+# failed last run or unreadable files warn right away; on a
 # backup host per client the same, a failed check is crit, disk >90/95 %.
 # DNSSEC: signatures <7 days warn / <3 days crit; a zone with a DS at the
 # parent that does not validate is crit.
@@ -115,6 +116,33 @@ dnssec_check() { # <zone>
         [ "$days" -lt 0 ] || detail+=", signatures valid $days days"
     fi
     out "$lvl" "dnssec:$1" "$detail"
+}
+
+# Off-site backup (haic-backup's state file): age of the last snapshot, and
+# whether the last run failed – a failed run is a warn right away, not only
+# when the snapshot gets old (a run in progress does not count).
+backup_level() { # <state file> <now> <running yes|no> – prints level<TAB>detail
+    local f=$1 now=$2 last attempt err snap age lvl detail
+    last=$(sed -n 's/^last_success=//p' "$f" 2>/dev/null)
+    attempt=$(sed -n 's/^last_attempt=//p' "$f" 2>/dev/null)
+    err=$(sed -n 's/^last_error=//p' "$f" 2>/dev/null | tr '\t' ' ')
+    snap=$(sed -n 's/^last_snapshot=//p' "$f" 2>/dev/null)
+    if ! [[ $last =~ ^[0-9]+$ ]]; then
+        printf 'warn\tno successful backup yet%s\n' "${err:+ – $err}"
+        return 0
+    fi
+    age=$(( (now - last) / 3600 ))
+    if [ "$age" -gt 72 ]; then lvl=crit; elif [ "$age" -gt 36 ]; then lvl=warn; else lvl=ok; fi
+    detail="last snapshot $snap ${age} h ago"
+    if [ "$3" != yes ] && [[ $attempt =~ ^[0-9]+$ ]] && [ "$attempt" -gt "$last" ]; then
+        [ "$lvl" != ok ] || lvl=warn
+        detail+=" – last run failed $(date -d "@$attempt" '+%Y-%m-%d %H:%M'): ${err:-unknown error}"
+    elif [ -n "$err" ]; then
+        # a snapshot was made, but incomplete (restic exit 3)
+        [ "$lvl" != ok ] || lvl=warn
+        detail+=" – $err"
+    fi
+    printf '%s\t%s\n' "$lvl" "$detail"
 }
 
 run_checks() {
@@ -327,16 +355,10 @@ fi
 
 # ---------------------------------------------------------------- off-site backup
 if [ -s /etc/haic/backup.conf ] && systemctl is-enabled --quiet haic-backup.timer 2>/dev/null; then
-    bstate=/var/lib/haic/backup/state
-    last=$(sed -n 's/^last_success=//p' "$bstate" 2>/dev/null)
-    berr=$(sed -n 's/^last_error=//p' "$bstate" 2>/dev/null)
-    if [ -z "$last" ]; then
-        out warn backup "no successful backup yet${berr:+ – $berr}"
-    else
-        age=$(( ($(date +%s) - last) / 3600 ))
-        if [ "$age" -gt 72 ]; then lvl=crit; elif [ "$age" -gt 36 ]; then lvl=warn; else lvl=ok; fi
-        out "$lvl" backup "last snapshot $(sed -n 's/^last_snapshot=//p' "$bstate") ${age} h ago${berr:+ – last run: $berr}"
-    fi
+    brunning=no
+    ! systemctl is-active --quiet haic-backup.service 2>/dev/null || brunning=yes
+    IFS=$'\t' read -r blvl bdetail < <(backup_level /var/lib/haic/backup/state "$(date +%s)" "$brunning")
+    out "$blvl" backup "$bdetail"
 fi
 
 # ---------------------------------------------------------------- backup host (role backup)
