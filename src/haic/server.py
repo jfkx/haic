@@ -170,7 +170,8 @@ async def tail_log(server: str, source: str, lines: int = 100) -> str:
     journal:<service> (nginx, named, mariadb, certbot, phpX.Y-fpm),
     nginx:<file.log> (e.g. nginx:error.log, <site>.access.log, <site>.error.log),
     php-fpm:<X.Y>, letsencrypt, site-php:<site> (PHP error log of a site),
-    haic (audit trail of the helpers), fail2ban (bans)."""
+    haic (audit trail of the helpers), fail2ban (bans), backup (off-site
+    backup runs: results, files restic could not read, backend retries)."""
     return _text(await _helper(server, "haic-logs", source, str(lines)))
 
 
