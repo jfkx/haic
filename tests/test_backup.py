@@ -245,3 +245,43 @@ def test_run_issues():
 
 def test_run_issues_clean_run():
     assert run_issues('{"message_type":"status"}\n{"message_type":"summary"}\n') == []
+
+
+TREE_ERR = ('{"message_type":"error","error":{"message":"/etc/apt: tree 3f2a could not be loaded; the repository '
+            'could be damaged: ReadFull(<data/31b08fb6e8>): circuit breaker open for file <data/31b08fb6e8>"},'
+            '"during":"archival","item":"/etc/apt"}')
+
+
+def test_repository_errors_are_not_local_files():
+    out = "\n".join([
+        TREE_ERR,
+        '{"message_type":"error","error":{"message":"open /srv/www/repository/x: permission denied"},'
+        '"item":"/srv/www/repository/x"}',
+    ])
+    lines = run_issues(out)
+    assert lines[0].startswith("repository: /etc/apt – ") and "ReadFull(<data/31b08fb6e8>)" in lines[0]
+    assert lines[1].startswith("unreadable: /srv/www/repository/x – ")
+
+
+def issue_summary(tmp_path, state, *args):
+    (tmp_path / "state").write_text("".join(f"{k}={v}\n" for k, v in state.items()))
+    fns = subprocess.run(["sed", "-n", "/^state_get() {/p;/^issue_summary() {/,/^}/p", str(B)],
+                         capture_output=True, text=True).stdout
+    assert "issue_summary" in fns and "state_get" in fns
+    res = subprocess.run(["bash", "-c", f'set -euo pipefail; STATE_DIR="$1"; {fns}\nissue_summary "$2" "$3" "$4"',
+                          "x", str(tmp_path), *args], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    return res.stdout.strip()
+
+
+def test_issue_summary(tmp_path):
+    st = {"last_repo_errors": "40: ReadFull(<data/31b08fb6e8>): circuit breaker open for file <data/31b08fb6e8>",
+          "last_unreadable": "2: /srv/www/a /srv/www/b"}
+    assert issue_summary(tmp_path, st, "0", "0", "0") == ""
+    assert issue_summary(tmp_path, st, "3", "0", "0") == "some files could not be read"
+    assert issue_summary(tmp_path, st, "3", "0", "40") == (
+        "repository errors on the backup host (40: ReadFull(<data/31b08fb6e8>): circuit breaker open for file "
+        "<data/31b08fb6e8>)")
+    both = issue_summary(tmp_path, st, "3", "2", "40")
+    assert both.startswith("repository errors on the backup host (40:")
+    assert both.endswith("; files on this server could not be read (2: /srv/www/a /srv/www/b)")
