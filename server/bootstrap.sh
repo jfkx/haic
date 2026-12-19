@@ -51,7 +51,9 @@ tar -cf - -C "$src" bundle.tar bundle.tar.sig | bash "$work/sbin/haic-update" in
 # 5) Optional hardening (scripts/bootstrap-server.sh --harden, cloud-init.sh --harden).
 if [ -f "$src/harden" ]; then
     # SSH: keys only, no root login (key-only if root already uses keys),
-    # no SHA-1 / 64-bit MACs. "10-" sorts before cloud-init's drop-in and
+    # no SHA-1 / 64-bit MACs, no X11 forwarding (a server has no use for it;
+    # TCP forwarding stays – editors' remote sessions and DB tunnels need
+    # it, haic's Match blocks restrict it for site users). "10-" sorts before cloud-init's drop-in and
     # sshd uses the first value of each keyword.
     conf=/etc/ssh/sshd_config.d/10-haic-hardening.conf
     root_login=no
@@ -62,6 +64,7 @@ if [ -f "$src/harden" ]; then
     install -d -m 755 /etc/ssh/sshd_config.d
     printf '%s\n' '# Managed by haic bootstrap (--harden).' \
         'PasswordAuthentication no' 'KbdInteractiveAuthentication no' "PermitRootLogin $root_login" \
+        'X11Forwarding no' \
         'MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com' > "$conf"
     chmod 644 "$conf"
     if sshd -t; then

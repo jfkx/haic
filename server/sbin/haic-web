@@ -864,6 +864,9 @@ cmd_setup() {
 ssl_session_cache shared:haic_ssl:10m;
 ssl_session_timeout 1d;
 ssl_session_tickets off;
+# TLS 1.2: forward secrecy and AEAD only (Mozilla "intermediate", without
+# DHE – nginx has no DH parameters); TLS 1.3 suites are not affected.
+ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
 
 EOF
     printf '%s\n' "$LOG_FORMAT_LINE" >> "$tmp"
