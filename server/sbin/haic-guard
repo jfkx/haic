@@ -2,9 +2,11 @@
 # haic-guard – fail2ban jails for the services managed by haic.
 #
 # Usage:
-#   haic-guard setup
+#   haic-guard setup [--trusted <addr>[,<addr>…] | --trusted none]
 #   haic-guard status
 #   haic-guard unban <ip>
+#   haic-guard trust <addr>          add a trusted address (and lift its bans)
+#   haic-guard untrust <addr>        remove a trusted address
 #
 # Jails (only for services installed on the server):
 #   nginx-forbidden    error logs of all sites: requests blocked by a rule –
@@ -29,7 +31,10 @@
 # No jail for refused DNS queries: they come over UDP, where the source can be
 # forged – a ban could be turned against legitimate resolvers. bind limits
 # abuse by response rate limiting instead (haic-dns setup).
-# Private networks and localhost are never banned.
+# Private networks and localhost are never banned, nor the trusted addresses
+# (setup --trusted: the admins' own IPs – kept in /etc/haic/guard-trusted
+# until changed; "none" clears them). A trusted address is exempt from every
+# jail, sshd and recidive included.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -45,6 +50,7 @@ SCANNER_FILTER=/etc/fail2ban/filter.d/haic-scanner.conf
 UNKNOWN_FILTER=/etc/fail2ban/filter.d/haic-unknown-host.conf
 F2B_CONF=/etc/fail2ban/fail2ban.d/haic.conf
 IGNORE="127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7"
+TRUSTED_CONF=/etc/haic/guard-trusted
 IPV4_RE='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
 IPV6_RE='^[0-9a-fA-F:]{2,39}$'
 
@@ -112,6 +118,21 @@ dbpurgeage = 30d
 EOF
 }
 
+# A trusted address: IPv4 (prefix >= 8) or IPv6 (prefix >= 32).
+valid_trusted() { # <addr>
+    local a=${1%/*} p=""
+    [ "$a" = "$1" ] || p=${1#*/}
+    if [[ $a =~ $IPV4_RE ]]; then
+        [ -z "$p" ] || { [[ $p =~ ^[0-9]{1,2}$ ]] && [ "$p" -ge 8 ] && [ "$p" -le 32 ]; }
+    elif [[ $a == *:* && $a =~ $IPV6_RE ]]; then
+        [ -z "$p" ] || { [[ $p =~ ^[0-9]{1,3}$ ]] && [ "$p" -ge 32 ] && [ "$p" -le 128 ]; }
+    else
+        return 1
+    fi
+}
+
+trusted_list() { [ -f "$TRUSTED_CONF" ] && grep -v '^#' "$TRUSTED_CONF" | grep . | tr '\n' ' ' | sed 's/ $//' || true; }
+
 render_jail() { # <with nginx 0|1> <with named 0|1>
     echo "# Managed by haic-guard – do not edit by hand."
     cat <<EOF
@@ -120,6 +141,8 @@ render_jail() { # <with nginx 0|1> <with named 0|1>
 # Each further ban of the same address lasts twice as long, up to 4 weeks.
 bantime.increment = true
 bantime.maxtime   = 4w
+# never banned anywhere (also sshd): localhost, private networks, trusted
+ignoreip = $IGNORE
 EOF
     if [ "$1" = 1 ]; then
         cat <<EOF
@@ -216,7 +239,24 @@ render_file() { # <path> <with nginx> <with named>
 }
 
 cmd_setup() {
-    [ $# -eq 0 ] || die "usage: haic-guard setup"
+    local trusted="" set_trusted=0 a
+    case "${1:-}" in
+        "") [ $# -eq 0 ] || die "usage: haic-guard setup [--trusted <addr>[,<addr>…]|none]" ;;
+        --trusted)
+            [ $# -eq 2 ] || die "usage: haic-guard setup [--trusted <addr>[,<addr>…]|none]"
+            set_trusted=1
+            if [ "$2" != none ]; then
+                [ "$(tr ',' '\n' <<<"$2" | grep -c .)" -le 20 ] || die "at most 20 trusted addresses"
+                for a in ${2//,/ }; do
+                    valid_trusted "$a" || die "invalid trusted address: $a (IPv4/IPv6, prefix at least /8 resp. /32)"
+                    trusted+="$a "
+                done
+                trusted=${trusted% }
+            fi ;;
+        *) die "usage: haic-guard setup [--trusted <addr>[,<addr>…]|none]" ;;
+    esac
+    [ "$set_trusted" = 1 ] || trusted=$( [ "$dry_run" = 1 ] || trusted_list )
+    [ -z "$trusted" ] || IGNORE="$IGNORE $trusted"
     local with_nginx=0 with_named=0 files=("$FILTER" "$SCANNER_FILTER" "$UNKNOWN_FILTER" "$F2B_CONF" "$JAIL")
     if [ "$dry_run" = 1 ]; then
         render_filter
@@ -235,6 +275,13 @@ cmd_setup() {
 
     install -d -m 700 /var/backups/haic/guard
     install -d -m 755 "$(dirname "$F2B_CONF")"
+    local old_trusted
+    old_trusted=$(trusted_list)
+    if [ "$set_trusted" = 1 ]; then
+        install -d -m 755 "$(dirname "$TRUSTED_CONF")"
+        { echo "# Managed by haic-guard (setup --trusted): never banned."; tr ' ' '\n' <<<"$trusted" | grep .; } > "$TRUSTED_CONF" || true
+        chmod 644 "$TRUSTED_CONF"
+    fi
     local f tmpdir content
     tmpdir=$(mktemp -d)
     # keep the previous state of every file (".absent" = did not exist)
@@ -262,6 +309,9 @@ cmd_setup() {
             if [ -e "$tmpdir/$(basename "$f").absent" ]; then rm -f "$f"; else cp -p "$tmpdir/$(basename "$f")" "$f"; fi
         done
         rm -rf "$tmpdir"
+        if [ "$set_trusted" = 1 ]; then
+            { echo "# Managed by haic-guard (setup --trusted): never banned."; tr ' ' '\n' <<<"$old_trusted" | grep .; } > "$TRUSTED_CONF" || true
+        fi
         fail "fail2ban configuration test failed, previous state restored"
     fi
     # fail2ban.d (database purge age) is read only when fail2ban starts; the
@@ -279,6 +329,7 @@ cmd_setup() {
         fail2ban-client reload >/dev/null
     fi
     echo "fail2ban: haic jails active – $(fail2ban-client status | sed -n 's/.*Jail list:[[:space:]]*//p')"
+    echo "trusted (never banned): ${trusted:-none}"
 }
 
 cmd_status() {
@@ -296,6 +347,7 @@ cmd_status() {
             /Banned IP list/   { sub(/.*Banned IP list:[[:space:]]*/, ""); ips = $0 }
             END { printf "%-18s banned=%s (total %s) failed=%s (total %s)%s\n", j, banned, tbanned, failed, tfailed, (ips != "" ? "  ips: " ips : "") }'
     done
+    echo "trusted (never banned): $(t=$(trusted_list); echo "${t:-none}")"
 }
 
 cmd_unban() {
@@ -308,13 +360,37 @@ cmd_unban() {
     echo "unbanned $1 in $n jail(s)"
 }
 
-[ $# -ge 1 ] || die "usage: haic-guard setup|status|unban ..."
+# Add / remove one trusted address; the jails are re-rendered and reloaded.
+cmd_trust() { # <add|del> <addr>
+    [ $# -eq 2 ] || die "usage: haic-guard trust|untrust <addr>"
+    valid_trusted "$2" || die "invalid trusted address: $2 (IPv4/IPv6, prefix at least /8 resp. /32)"
+    [ "$dry_run" = 0 ] || die "trust has no dry run"
+    local cur new="" a
+    cur=$(trusted_list)
+    if [ "$1" = add ]; then
+        if grep -qxF -- "$2" <<<"$(tr ' ' '\n' <<<"$cur")"; then echo "$2 is already trusted"; return 0; fi
+        new=$(echo $cur "$2")
+    else
+        grep -qxF -- "$2" <<<"$(tr ' ' '\n' <<<"$cur")" || { echo "$2 is not trusted"; return 0; }
+        for a in $cur; do [ "$a" = "$2" ] || new+="$a "; done
+        new=${new% }
+    fi
+    new=${new// /,}
+    cmd_setup --trusted "${new:-none}"
+    if [ "$1" = add ] && [[ $2 != */* ]]; then
+        echo "unbanned $2 in $(fail2ban-client unban "$2" 2>/dev/null || echo 0) jail(s)"
+    fi
+}
+
+[ $# -ge 1 ] || die "usage: haic-guard setup|status|unban|trust|untrust ..."
 action=$1
 shift
-case "$action" in setup|unban) audit "haic-guard $action $*" ;; esac
+case "$action" in setup|unban|trust|untrust) audit "haic-guard $action $*" ;; esac
 case "$action" in
     setup)  cmd_setup "$@" ;;
     status) cmd_status "$@" ;;
     unban)  cmd_unban "$@" ;;
+    trust)   cmd_trust add "$@" ;;
+    untrust) cmd_trust del "$@" ;;
     *)      die "action not allowed: $action" ;;
 esac

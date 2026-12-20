@@ -25,7 +25,7 @@ Write tools: helpers_update, package_install, auto_updates_set, housekeeping_set
 dns_zone_dnssec, dns_record_add/delete, dns_secondary_setup/add/delete, cert_setup/link/issue/delete, web_setup,
 site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
-guard_setup/unban, account_create/delete, alerts_set/route/telegram_chat/remove/test/summary,
+guard_setup/unban/trust/untrust, account_create/delete, alerts_set/route/telegram_chat/remove/test/summary,
 backup_setup/run/restore/disable, backup_server_setup, backup_link,
 backup_server_client_delete, backup_server_remove,
 monitoring_setup/link/unlink/admin_reset/remove, logs_setup/link/unlink;
@@ -851,7 +851,7 @@ async def site_php_limits(
 
 
 @write_tool(WRITE)
-async def guard_setup(server: str) -> str:
+async def guard_setup(server: str, trusted: list[str] | None = None) -> str:
     """(Re)install the haic fail2ban jails for the services on the server:
     nginx-forbidden, nginx-botsearch, nginx-bad-request, haic-scanner (403/404
     on paths only scanners request: .env*, .git, .aws, /config.json, /env.js,
@@ -861,8 +861,32 @@ async def guard_setup(server: str) -> str:
     (refused zone transfers, TCP only), recidive. Repeat offenders get
     doubling bans up to 4 weeks. Private networks are never banned. Refused
     DNS queries are not banned on purpose (UDP sources can be forged) – bind
-    uses rate limiting. Run web_setup first so the PHP rate limit exists."""
-    return _text(await _helper(server, "haic-guard", "setup"))
+    uses rate limiting. Run web_setup first so the PHP rate limit exists.
+    trusted: the admins' own addresses (IPv4/IPv6, optional prefix), never
+    banned in any jail (sshd and recidive included) – kept on the server
+    until changed; omit to keep the current list, [] to clear it. Ask the
+    user before adding an address; a pen tester's address must not be
+    trusted, or the test cannot see the bans."""
+    args = ["setup"]
+    if trusted is not None:
+        args += ["--trusted", ",".join(trusted) if trusted else "none"]
+    return _text(await _helper(server, "haic-guard", *args))
+
+
+@write_tool(WRITE)
+async def guard_trust(server: str, address: str) -> str:
+    """Add an address (IPv4/IPv6, optional prefix) to the server's trusted
+    list – never banned in any jail, sshd and recidive included – and lift
+    its current bans. For the admins' own IPs, when the user asks; never a
+    pen tester's address. guard_status shows the list."""
+    return _text(await _helper(server, "haic-guard", "trust", address))
+
+
+@write_tool(WRITE)
+async def guard_untrust(server: str, address: str) -> str:
+    """Remove an address from the server's trusted list (it can be banned
+    again)."""
+    return _text(await _helper(server, "haic-guard", "untrust", address))
 
 
 @mcp.tool(annotations=READ_ONLY)

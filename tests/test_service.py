@@ -62,3 +62,19 @@ def test_failure_returns_status(calls):
         asyncio.run(server.service_restart(server="owl", service="mariadb"))
     assert "failed" in str(e.value) and "last log lines" in str(e.value)
     assert seen[-1][2] == ("status", "mariadb")
+
+
+def test_guard_setup_trusted_args(calls):
+    seen, _ = calls
+    asyncio.run(server.guard_setup(server="owl"))
+    asyncio.run(server.guard_setup(server="owl", trusted=["85.70.69.46", "2001:db8::/48"]))
+    asyncio.run(server.guard_setup(server="owl", trusted=[]))
+    assert [a for _, _, a in seen] == [("setup",), ("setup", "--trusted", "85.70.69.46,2001:db8::/48"),
+                                       ("setup", "--trusted", "none")]
+
+
+def test_guard_trust_untrust(calls):
+    seen, _ = calls
+    asyncio.run(server.guard_trust(server="owl", address="85.70.69.46"))
+    asyncio.run(server.guard_untrust(server="owl", address="85.70.69.46"))
+    assert [a for _, _, a in seen] == [("trust", "85.70.69.46"), ("untrust", "85.70.69.46")]
