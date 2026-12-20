@@ -853,10 +853,15 @@ async def site_php_limits(
 @write_tool(WRITE)
 async def guard_setup(server: str) -> str:
     """(Re)install the haic fail2ban jails for the services on the server:
-    nginx-forbidden (scanners probing /.env, /.git …), nginx-botsearch,
-    nginx-bad-request, haic-named-axfr (refused zone transfers, TCP only),
-    recidive. Private networks are never banned. Refused DNS queries are not
-    banned on purpose (UDP sources can be forged) – bind uses rate limiting."""
+    nginx-forbidden, nginx-botsearch, nginx-bad-request, haic-scanner (403/404
+    on paths only scanners request: .env*, .git, .aws, /config.json, /env.js,
+    backups, phpunit … – 4 in 10 min → 1 day), haic-unknown-host (requests for
+    the bare IP or unknown host names – 3 in 1 h → 1 day), nginx-limit-req
+    (clients that keep hitting the sites' PHP rate limit), haic-named-axfr
+    (refused zone transfers, TCP only), recidive. Repeat offenders get
+    doubling bans up to 4 weeks. Private networks are never banned. Refused
+    DNS queries are not banned on purpose (UDP sources can be forged) – bind
+    uses rate limiting. Run web_setup first so the PHP rate limit exists."""
     return _text(await _helper(server, "haic-guard", "setup"))
 
 

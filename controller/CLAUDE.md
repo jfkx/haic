@@ -362,12 +362,20 @@ zones live on the dns-primary – the same server or another one.
 
 ## Protection (fail2ban, rate limiting)
 
-- `guard_setup` once per server (again after installing nginx or bind):
-  jails for scanners on the sites (`nginx-forbidden`, `nginx-botsearch`,
-  `nginx-bad-request`), refused zone transfers (`haic-named-axfr`) and
-  repeat offenders (`recidive`). `guard_status` shows bans, `tail_log
-  fail2ban` the details, `guard_unban` lifts a ban (e.g. a customer who
-  locked himself out via SSH/SFTP).
+- `guard_setup` once per server (again after installing nginx or bind, and
+  after a haic update that changes the jails): jails for scanners on the
+  sites (`nginx-forbidden`, `nginx-botsearch`, `nginx-bad-request`, and
+  `haic-scanner` for today's probes of `.env`, `.git`, `/config.json` …),
+  for requests to the bare IP / unknown hosts (`haic-unknown-host`), for
+  clients that keep hitting the PHP rate limit (`nginx-limit-req`), refused
+  zone transfers (`haic-named-axfr`) and repeat offenders (`recidive`);
+  repeated bans of the same address double, up to 4 weeks. `guard_status`
+  shows bans, `tail_log fail2ban` the details, `guard_unban` lifts a ban
+  (e.g. a customer who locked himself out via SSH/SFTP).
+- PHP of every site is rate limited per client address (`web_setup`: about
+  10 requests/s, bursts of 40, then HTTP 429; static files unlimited). A
+  customer whose app legitimately needs more (an API hammered by one client
+  address) is a reason to talk to the user, not to remove the limit.
 - DNS abuse is limited by response rate limiting in bind (`dns_setup`
   installs it), not by bans – UDP sources can be forged.
 
