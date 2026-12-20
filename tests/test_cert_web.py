@@ -382,3 +382,15 @@ def test_nginx_logs_to_journal_only_while_shipped():
     proxy = subprocess.run([str(SBIN / "haic-web"), "proxy-set", "g.example.cz", "127.0.0.1:3000"],
                            capture_output=True, text=True, env={**env, "HAIC_WEB_TEST_JOURNAL": "1"}).stdout
     assert "access_log syslog:server=unix:/dev/log,tag=nginx,nohostname haic;" in proxy
+
+
+def test_php_location_is_rate_limited():
+    out = ok("haic-web", "site-add", "example.cz", "8.4")
+    php = out.split("location ~ \\.php$ {", 1)[1].split("}", 1)[0]
+    assert "limit_req zone=haic_php burst=40 nodelay;" in php
+
+
+def test_global_conf_defines_the_rate_limit_zone():
+    src = (SBIN / "haic-web").read_text()
+    assert "limit_req_zone $binary_remote_addr zone=haic_php:10m rate=10r/s;" in src
+    assert "limit_req_status 429;" in src

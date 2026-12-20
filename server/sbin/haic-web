@@ -474,7 +474,7 @@ EOF
         cat <<EOF
     location ~ \\.php\$ {
         try_files \$uri =404;
-        fastcgi_split_path_info ^(.+\\.php)(/.+)\$;
+        fastcgi_split_path_info ^(.+\\.php)(/.+)\$;$limit
         fastcgi_pass unix:/run/php/haic-$site.sock;
         fastcgi_index index.php;
         include fastcgi_params;
@@ -515,6 +515,11 @@ render_server() { # <site> <php> <cert|-> <server_name> <root> <upload MB> [<val
         ! grep -qx '# haic: own-index' "$inc" || index=""
     fi
     if [ "$dry_run" = 1 ] || grep -qs '^log_format haic ' "$NGINX_GLOBAL"; then fmt=" haic"; fi
+    # the rate limit zone exists once web_setup ran with this version
+    local limit=""
+    if [ "$dry_run" = 1 ] || grep -qs '^limit_req_zone .*zone=haic_php:' "$NGINX_GLOBAL"; then
+        limit=$'\n        limit_req zone=haic_php burst=40 nodelay;'
+    fi
     if [ "$cert" = - ]; then
         cat <<EOF
 server {
@@ -867,6 +872,12 @@ ssl_session_tickets off;
 # TLS 1.2: forward secrecy and AEAD only (Mozilla "intermediate", without
 # DHE – nginx has no DH parameters); TLS 1.3 suites are not affected.
 ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+
+# PHP of the sites: per client address about 10 requests/s with bursts of 40,
+# beyond that 429 – crawlers and scanners cannot exhaust the PHP workers.
+# Static files are not limited. haic-guard bans clients that keep hitting it.
+limit_req_zone $binary_remote_addr zone=haic_php:10m rate=10r/s;
+limit_req_status 429;
 
 EOF
     printf '%s\n' "$LOG_FORMAT_LINE" >> "$tmp"
