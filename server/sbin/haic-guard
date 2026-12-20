@@ -5,6 +5,8 @@
 #   haic-guard setup [--trusted <addr>[,<addr>…] | --trusted none]
 #   haic-guard status
 #   haic-guard unban <ip>
+#   haic-guard trust <addr>          add a trusted address (and lift its bans)
+#   haic-guard untrust <addr>        remove a trusted address
 #
 # Jails (only for services installed on the server):
 #   nginx-forbidden    error logs of all sites: requests blocked by a rule –
@@ -358,13 +360,37 @@ cmd_unban() {
     echo "unbanned $1 in $n jail(s)"
 }
 
-[ $# -ge 1 ] || die "usage: haic-guard setup|status|unban ..."
+# Add / remove one trusted address; the jails are re-rendered and reloaded.
+cmd_trust() { # <add|del> <addr>
+    [ $# -eq 2 ] || die "usage: haic-guard trust|untrust <addr>"
+    valid_trusted "$2" || die "invalid trusted address: $2 (IPv4/IPv6, prefix at least /8 resp. /32)"
+    [ "$dry_run" = 0 ] || die "trust has no dry run"
+    local cur new="" a
+    cur=$(trusted_list)
+    if [ "$1" = add ]; then
+        if grep -qxF -- "$2" <<<"$(tr ' ' '\n' <<<"$cur")"; then echo "$2 is already trusted"; return 0; fi
+        new=$(echo $cur "$2")
+    else
+        grep -qxF -- "$2" <<<"$(tr ' ' '\n' <<<"$cur")" || { echo "$2 is not trusted"; return 0; }
+        for a in $cur; do [ "$a" = "$2" ] || new+="$a "; done
+        new=${new% }
+    fi
+    new=${new// /,}
+    cmd_setup --trusted "${new:-none}"
+    if [ "$1" = add ] && [[ $2 != */* ]]; then
+        echo "unbanned $2 in $(fail2ban-client unban "$2" 2>/dev/null || echo 0) jail(s)"
+    fi
+}
+
+[ $# -ge 1 ] || die "usage: haic-guard setup|status|unban|trust|untrust ..."
 action=$1
 shift
-case "$action" in setup|unban) audit "haic-guard $action $*" ;; esac
+case "$action" in setup|unban|trust|untrust) audit "haic-guard $action $*" ;; esac
 case "$action" in
     setup)  cmd_setup "$@" ;;
     status) cmd_status "$@" ;;
     unban)  cmd_unban "$@" ;;
+    trust)   cmd_trust add "$@" ;;
+    untrust) cmd_trust del "$@" ;;
     *)      die "action not allowed: $action" ;;
 esac

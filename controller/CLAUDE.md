@@ -373,8 +373,9 @@ zones live on the dns-primary – the same server or another one.
   clients that keep hitting the PHP rate limit (`nginx-limit-req`), refused
   zone transfers (`haic-named-axfr`) and repeat offenders (`recidive`);
   repeated bans of the same address double, up to 4 weeks. The admins' own
-  IPs can be exempted with `guard_setup trusted=[…]` (kept until changed;
-  ask first) – never a pen tester's address. `guard_status`
+  IPs are exempted on request: `guard_trust <server> <ip>` (also lifts its
+  bans), `guard_untrust` removes it, `guard_status` lists them; kept on the
+  server until changed – never a pen tester's address. `guard_status`
   shows bans, `tail_log fail2ban` the details, `guard_unban` lifts a ban
   (e.g. a customer who locked himself out via SSH/SFTP).
 - PHP of every site is rate limited per client address (`web_setup`: about
