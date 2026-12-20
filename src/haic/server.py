@@ -851,7 +851,7 @@ async def site_php_limits(
 
 
 @write_tool(WRITE)
-async def guard_setup(server: str) -> str:
+async def guard_setup(server: str, trusted: list[str] | None = None) -> str:
     """(Re)install the haic fail2ban jails for the services on the server:
     nginx-forbidden, nginx-botsearch, nginx-bad-request, haic-scanner (403/404
     on paths only scanners request: .env*, .git, .aws, /config.json, /env.js,
@@ -861,8 +861,16 @@ async def guard_setup(server: str) -> str:
     (refused zone transfers, TCP only), recidive. Repeat offenders get
     doubling bans up to 4 weeks. Private networks are never banned. Refused
     DNS queries are not banned on purpose (UDP sources can be forged) – bind
-    uses rate limiting. Run web_setup first so the PHP rate limit exists."""
-    return _text(await _helper(server, "haic-guard", "setup"))
+    uses rate limiting. Run web_setup first so the PHP rate limit exists.
+    trusted: the admins' own addresses (IPv4/IPv6, optional prefix), never
+    banned in any jail (sshd and recidive included) – kept on the server
+    until changed; omit to keep the current list, [] to clear it. Ask the
+    user before adding an address; a pen tester's address must not be
+    trusted, or the test cannot see the bans."""
+    args = ["setup"]
+    if trusted is not None:
+        args += ["--trusted", ",".join(trusted) if trusted else "none"]
+    return _text(await _helper(server, "haic-guard", *args))
 
 
 @mcp.tool(annotations=READ_ONLY)

@@ -423,8 +423,8 @@ site_user() { printf 'w%s' "$(printf '%s' "$1" | sha1sum | cut -c1-8)"; }
 
 # ------------------------------------------------------------- rendering
 
-render_pool() { # <site> <user> <php> <memory MB> <upload MB> <workers>
-    local site=$1 user=$2 dir="$SITES_ROOT/$1" memory=$4 upload=$5 workers=$6
+render_pool() { # <site> <user> <php> <memory MB> <upload MB> <workers> <https 0|1>
+    local site=$1 user=$2 dir="$SITES_ROOT/$1" memory=$4 upload=$5 workers=$6 https=${7:-0}
     cat <<EOF
 ; Managed by haic-web – do not edit by hand.
 [$site]
@@ -453,7 +453,12 @@ php_admin_value[upload_max_filesize] = ${upload}M
 php_admin_value[post_max_size] = $((upload + 8))M
 ; Websites do not send mail through the server (use an SMTP account instead).
 php_admin_value[sendmail_path] = /bin/false
+; Safer session defaults – an application can still change them (ini_set).
+php_value[session.use_strict_mode] = 1
+php_value[session.cookie_httponly] = 1
+php_value[session.cookie_samesite] = Lax
 EOF
+    [ "$https" = 0 ] || echo "php_value[session.cookie_secure] = 1"
 }
 
 render_locations() { # <site> <php> [<1 = the site user's config has its own location />]
@@ -802,7 +807,7 @@ apply_site() { # <site>
     install -o root -g root -m 644 "$tmpdir/vhost.new" "$vhost"
     ln -sfn "$vhost" "$link"
     if [ -n "$pool" ]; then
-        render_pool "$site" "$user" "$php" "$memory" "$upload" "$workers" > "$tmpdir/pool.new"
+        render_pool "$site" "$user" "$php" "$memory" "$upload" "$workers" "$([ -n "$cert" ] && [ "$cert" != - ] && echo 1 || echo 0)" > "$tmpdir/pool.new"
         install -o root -g root -m 644 "$tmpdir/pool.new" "$pool"
     fi
 
@@ -1081,7 +1086,7 @@ cmd_site_add() {
         render_vhost "$site" "$php" "${cert:--}" "$names" "$upload" web "$subdomains"
         if [ "$php" != none ]; then
             echo "### pool"
-            render_pool "$site" "$user" "$php" "$memory" "$upload" "$workers"
+            render_pool "$site" "$user" "$php" "$memory" "$upload" "$workers" "$([ -n "$cert" ] && [ "$cert" != - ] && echo 1 || echo 0)"
         fi
         echo "### logrotate"
         render_logrotate "$site" "$user"

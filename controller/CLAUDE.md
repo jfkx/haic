@@ -285,7 +285,10 @@ zones live on the dns-primary – the same server or another one.
   no admin step, no reload. Requires DNS `*.<site>` (an account's zone has
   `*` A) and for HTTPS a certificate with `*.<site>` (accounts get one).
   Subdomains share the site's PHP pool, limits and logs (the access log
-  records the host). `site_show` lists which folder serves which hostname
+  records the host). They belong to the site's owner: same Unix user, so a
+  subdomain's PHP can read the others – that is by design, not a boundary.
+  A different customer always gets a different site (own Unix user, PHP
+  pool and socket, `open_basedir`, `web/` 2750 unreadable for other sites). `site_show` lists which folder serves which hostname
   and flags folders the web server cannot read (a 404 with "Permission
   denied" in the site's nginx error log – the user must give the group
   read access, g+rX). `.htaccess` has no effect on nginx; requests for
@@ -369,7 +372,9 @@ zones live on the dns-primary – the same server or another one.
   for requests to the bare IP / unknown hosts (`haic-unknown-host`), for
   clients that keep hitting the PHP rate limit (`nginx-limit-req`), refused
   zone transfers (`haic-named-axfr`) and repeat offenders (`recidive`);
-  repeated bans of the same address double, up to 4 weeks. `guard_status`
+  repeated bans of the same address double, up to 4 weeks. The admins' own
+  IPs can be exempted with `guard_setup trusted=[…]` (kept until changed;
+  ask first) – never a pen tester's address. `guard_status`
   shows bans, `tail_log fail2ban` the details, `guard_unban` lifts a ban
   (e.g. a customer who locked himself out via SSH/SFTP).
 - PHP of every site is rate limited per client address (`web_setup`: about

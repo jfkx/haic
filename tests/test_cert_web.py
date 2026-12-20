@@ -394,3 +394,13 @@ def test_global_conf_defines_the_rate_limit_zone():
     src = (SBIN / "haic-web").read_text()
     assert "limit_req_zone $binary_remote_addr zone=haic_php:10m rate=10r/s;" in src
     assert "limit_req_status 429;" in src
+
+
+def test_pool_session_defaults():
+    http = ok("haic-web", "site-add", "example.cz", "8.4").split("### pool", 1)[1].split("###", 1)[0]
+    for line in ("php_value[session.use_strict_mode] = 1", "php_value[session.cookie_httponly] = 1",
+                 "php_value[session.cookie_samesite] = Lax"):
+        assert line in http
+    assert "cookie_secure" not in http                       # plain HTTP site: the cookie would never be sent
+    https = ok("haic-web", "site-add", "example.cz", "8.4", "--cert", "example.cz").split("### pool", 1)[1]
+    assert "php_value[session.cookie_secure] = 1" in https.split("###", 1)[0]

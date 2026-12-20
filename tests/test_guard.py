@@ -13,8 +13,8 @@ def run(helper, *args, env_name="HAIC_GUARD_DRY_RUN"):
     return subprocess.run([str(SBIN / helper), *args], capture_output=True, text=True, env=env)
 
 
-def setup_parts():
-    out = run("haic-guard", "setup").stdout
+def setup_parts(*args):
+    out = run("haic-guard", "setup", *args).stdout
     parts = {}
     filt, rest = out.split("### ", 1)[0], "### " + out.split("### ", 1)[1]
     parts["haic-named-axfr.conf"] = filt
@@ -34,7 +34,9 @@ def test_setup_renders_jails_and_filters():
         assert f"[{name}]" in jail
     assert "logpath  = /var/log/nginx/*error.log" in jail
     assert "protocol = tcp" in jail
-    assert jail.count("ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7") == 8
+    assert jail.count("ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7") == 9
+    # [DEFAULT] covers jails haic does not define (sshd)
+    assert jail.split("[DEFAULT]", 1)[1].split("\n[", 1)[0].count("ignoreip = ") == 1
     assert "named-refused" not in jail
     # repeat offenders: longer bans, history kept long enough
     assert "bantime.increment = true" in jail and "bantime.maxtime   = 4w" in jail
@@ -97,6 +99,14 @@ def test_dns_options_have_rate_limit():
         ("unban", "example.com"),
         ("unban", "--all"),
         ("setup", "x"),
+        ("setup", "--trusted"),
+        ("setup", "--trusted", "85.70.69.46", "x"),
+        ("setup", "--trusted", "0.0.0.0/0"),
+        ("setup", "--trusted", "85.0.0.0/4"),
+        ("setup", "--trusted", "2001:db8::/16"),
+        ("setup", "--trusted", "85.70.69.46;id"),
+        ("setup", "--trusted", "example.com"),
+        ("setup", "--trusted", ",".join(f"10.0.0.{i}" for i in range(21))),
         ("status", "x"),
         ("ban", "1.2.3.4"),
         ("stop",),
@@ -106,3 +116,12 @@ def test_dns_options_have_rate_limit():
 def test_rejects(args):
     res = run("haic-guard", *args)
     assert res.returncode == 2, (args, res.stdout, res.stderr)
+
+
+def test_trusted_addresses_are_never_banned():
+    jail = setup_parts("--trusted", "85.70.69.46,2001:db8::/48")["jail"]
+    lines = [l for l in jail.splitlines() if l.startswith("ignoreip = ")]
+    assert len(lines) == 9
+    assert all(l.endswith(" fc00::/7 85.70.69.46 2001:db8::/48") for l in lines)
+    plain = setup_parts("--trusted", "none")["jail"]
+    assert "85.70.69.46" not in plain
