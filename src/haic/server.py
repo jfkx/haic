@@ -23,7 +23,7 @@ Servers and their roles are in the inventory – start with list_servers.
 Services: nginx, named, mariadb, phpX.Y-fpm (e.g. php8.4-fpm).
 Write tools: helpers_update, package_install, auto_updates_set, housekeeping_setup, server_reboot, service_restart, firewall_*, dns_setup, dns_zone_add/delete,
 dns_zone_dnssec, dns_record_add/delete, dns_secondary_setup/add/delete, cert_setup/link/issue/delete, web_setup,
-site_add/tls/subdomains/delete/php_limits/purge, proxy_set/delete,
+site_add/tls/subdomains/waf/waf_exclude/delete/php_limits/purge, proxy_set/delete,
 sftp_setup, sftp_key_add/delete, site_db_tunnel, db_setup/add/delete/password_rotate/backup/restore,
 guard_setup/unban/trust/untrust, account_create/delete, alerts_set/route/telegram_chat/remove/test/summary,
 backup_setup/run/restore/disable, backup_server_setup, backup_link,
@@ -600,6 +600,36 @@ async def site_subdomains(server: str, site: str, enabled: bool) -> str:
     – absolute paths in the application may need fixing; ask first. A
     separate site <name>.<site> always wins over a folder."""
     return _text(await _helper(server, "haic-web", "site-subdomains", site, "on" if enabled else "off"))
+
+
+@write_tool(WRITE)
+async def site_waf(server: str, site: str, mode: str) -> str:
+    """Web application firewall of a site (ModSecurity + OWASP Core Rule Set):
+    "detect" logs what would be blocked, "block" refuses it with 403, "off".
+    Needs the packages libnginx-mod-http-modsecurity and modsecurity-crs
+    (package_install; ask first). Start with detect, look at
+    site_waf_report after real use, exclude rules that hit legitimate
+    requests (site_waf_exclude), and switch to block only with the user's
+    OK. Applies to the site, its aliases and subdomains."""
+    return _text(await _helper(server, "haic-web", "site-waf", site, mode))
+
+
+@write_tool(WRITE)
+async def site_waf_exclude(server: str, site: str, rule_id: str, remove: bool = False) -> str:
+    """Exclude a WAF rule (six-digit id from site_waf_report, e.g. 942100)
+    for a site whose legitimate requests trigger it; remove=True takes the
+    exclusion back. Exclude only after checking that the matches are
+    legitimate (the user's own requests, a known application feature)."""
+    return _text(await _helper(server, "haic-web", "site-waf-exclude", site, "del" if remove else "add", rule_id))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def site_waf_report(server: str, site: str) -> str:
+    """WAF matches of a site (current log, about a week): mode, exclusions,
+    how many requests matched and how many crossed the blocking threshold,
+    rules with the fields they matched in, paths (without query strings),
+    clients, latest entries. Never shows the matched values."""
+    return _text(await _helper(server, "haic-web", "site-waf-report", site))
 
 
 @write_tool(WRITE)

@@ -8,6 +8,9 @@
 #   haic-web site-add <site> <php-version|none> [--cert <cert-name>] [--no-subdomains]
 #                     [--memory <MB>] [--upload <MB>] [--workers <N>] [<alias>...]
 #   haic-web site-subdomains <site> on|off
+#   haic-web site-waf <site> off|detect|block
+#   haic-web site-waf-exclude <site> add|del <rule-id>
+#   haic-web site-waf-report <site>
 #   haic-web conf-sync                  timer: apply site users' nginx configs
 #   haic-web conf-check                 validate a site nginx config on stdin
 #   haic-web site-php <site> [version=<X.Y|none>] [memory=<MB>] [upload=<MB>] [workers=<N>]
@@ -95,6 +98,21 @@
 # be changed over SFTP. The sshd drop-in is checked with sshd -t before a
 # reload; access of other users is not affected.
 #
+# Web application firewall (site-waf): ModSecurity with the OWASP Core Rule
+# Set (Debian packages libnginx-mod-http-modsecurity, modsecurity-crs). The
+# rules are loaded once for all of nginx (/etc/nginx/haic-waf/main.conf) and
+# switched on per site: detect = log what would be blocked, block = refuse it
+# (403). Start with detect, read site-waf-report, exclude rules that hit
+# legitimate requests (site-waf-exclude), then block. Matches go to one
+# root-only log, /var/log/haic-waf/audit.log (JSON, one line per request,
+# tagged "haic-site <site> host <hostname>"); it holds no headers, bodies or
+# responses (no cookies, no page content), but the rule messages quote the
+# matched value – site-waf-report shows rules, fields and paths, never values.
+# Responses are not inspected; request bodies beyond the limits are inspected
+# partially, never refused. (Tested with Debian 13's packages: ModSecurity
+# ignores a per-site audit log path and records response bodies unless no
+# response MIME type matches – hence one log, the tag and "text/none".)
+#
 # Database access: with sftp-db-tunnel on, the site user may additionally
 # open an SSH tunnel to the local MariaDB (127.0.0.1:3306) – nothing else,
 # no remote forwarding. Desktop tools (DBeaver, HeidiSQL, ...) connect
@@ -125,6 +143,11 @@ UPSTREAM_RE='^(127\.0\.0\.1|\[::1\]|10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.
 CIDR4_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$'
 CIDR6_RE='^[0-9a-f:]{2,39}(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$'
 NGINX_USER_CONF=/etc/nginx/haic-conf
+WAF_DIR=/etc/nginx/haic-waf
+WAF_HTTP=/etc/nginx/conf.d/haic-waf.conf
+WAF_LOG_DIR=/var/log/haic-waf
+WAF_MODULE=/usr/lib/nginx/modules/ngx_http_modsecurity_module.so
+WAF_CRS=/usr/share/modsecurity-crs/rules
 CONF_STATE=$STATE_DIR/conf
 SYNC_UNIT=/etc/systemd/system/haic-web-sync
 MAX_SUBDOMAIN_CONFS=200
@@ -136,6 +159,12 @@ if [ "$(id -u)" -ne 0 ] && [ "${HAIC_WEB_DRY_RUN:-}" = 1 ]; then
     dry_run=1
     # tests: validated site configs to render
     NGINX_USER_CONF=${HAIC_WEB_CONF_STORE:-$NGINX_USER_CONF}
+fi
+# WAF mode of the site being rendered (apply_site sets it from the state;
+# tests: HAIC_WEB_TEST_WAF).
+SITE_WAF=off
+if [ "$dry_run" = 1 ]; then
+    case "${HAIC_WEB_TEST_WAF:-off}" in off|detect|block) SITE_WAF=${HAIC_WEB_TEST_WAF:-off} ;; esac
 fi
 
 read -r -d '' CONF_VALIDATOR <<'PERL' || true
@@ -562,6 +591,14 @@ EOF
     disable_symlinks if_not_owner from=$dir;
 
 EOF
+    if [ "${SITE_WAF:-off}" != off ]; then
+        cat <<EOF
+    # Web application firewall: ModSecurity + OWASP CRS, mode ${SITE_WAF} (site-waf).
+    modsecurity on;
+    modsecurity_rules_file $WAF_DIR/site-$site.conf;
+
+EOF
+    fi
     render_headers "$cert" "$inc"
     if [ -n "$inc" ]; then
         echo "    # The site user's conf/nginx.conf (validated copy)."
@@ -774,6 +811,115 @@ check_cert() { # <cert> <names...> – the certificate must exist and cover all 
     done
 }
 
+# ------------------------------------------------------------- WAF
+
+waf_available() {
+    [ -f "$WAF_MODULE" ] && [ -d "$WAF_CRS" ] && [ -f /etc/modsecurity/crs/crs-setup.conf ] \
+        && grep -qs ngx_http_modsecurity_module /etc/nginx/modules-enabled/*.conf
+}
+
+site_waf() { local v; v=$(state_get "$1" waf); echo "${v:-off}"; }
+
+render_waf_main() {
+    cat <<'EOF'
+# Managed by haic-web – do not edit by hand.
+# ModSecurity base settings and the OWASP Core Rule Set (Debian packages),
+# loaded once for all of nginx. The engine is off here; a site switches it
+# on in its own server blocks (haic-web site-waf).
+SecRuleEngine Off
+SecRequestBodyAccess On
+SecRule REQUEST_HEADERS:Content-Type "^(?:application(?:/soap\+|/)|text/)xml" "id:200000,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=XML"
+SecRule REQUEST_HEADERS:Content-Type "^application/json" "id:200001,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
+# Bodies beyond the limits are inspected partially, never refused (uploads).
+SecRequestBodyLimit 13107200
+SecRequestBodyNoFilesLimit 1048576
+SecRequestBodyLimitAction ProcessPartial
+SecRequestBodyJsonDepthLimit 512
+SecArgumentsLimit 1000
+SecRule &ARGS "@ge 1000" "id:200007,phase:2,t:none,log,deny,status:400,msg:'Failed to fully parse request body due to large argument count',severity:2"
+SecRule REQBODY_ERROR "!@eq 0" "id:200002,phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:200003,phase:2,t:none,log,deny,status:400,msg:'Multipart request body failed strict validation'"
+SecRule MULTIPART_UNMATCHED_BOUNDARY "@eq 1" "id:200004,phase:2,t:none,log,deny,msg:'Multipart parser detected a possible unmatched boundary.'"
+SecPcreMatchLimit 1000
+SecPcreMatchLimitRecursion 1000
+SecRule TX:/^MSC_/ "!@streq 0" "id:200005,phase:2,t:none,deny,msg:'ModSecurity internal error flagged: %{MATCHED_VAR_NAME}'"
+# Responses are not inspected (speed, downloads) – and with no MIME type
+# matching, no response body ends up in the audit log either.
+SecResponseBodyAccess Off
+SecResponseBodyMimeType text/none
+SecTmpDir /tmp/
+SecDataDir /tmp/
+# Audit log: only requests that matched a rule, without headers and bodies
+# (no cookies, form data or page content); every site tags its entries.
+SecAuditEngine RelevantOnly
+SecAuditLogRelevantStatus "^$"
+SecAuditLogParts AHZ
+SecAuditLogType Serial
+SecAuditLogFormat JSON
+SecAuditLog /var/log/haic-waf/audit.log
+SecArgumentSeparator &
+SecCookieFormat 0
+SecUnicodeMapFile /etc/nginx/unicode.mapping 20127
+SecStatusEngine Off
+Include /etc/modsecurity/crs/crs-setup.conf
+Include /etc/modsecurity/crs/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
+Include /usr/share/modsecurity-crs/rules/*.conf
+Include /etc/modsecurity/crs/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
+EOF
+}
+
+render_waf_site() { # <site> <detect|block> <excluded rule ids>
+    echo "# Managed by haic-web (site-waf) – do not edit by hand."
+    echo "SecRuleEngine $([ "$2" = block ] && echo On || echo DetectionOnly)"
+    local id
+    for id in $3; do
+        echo "SecRuleRemoveById $id"
+    done
+    echo "# tags this site's entries in the shared audit log (logging phase, also after a block)"
+    echo "SecRule TX:ANOMALY_SCORE|REQBODY_ERROR|MULTIPART_STRICT_ERROR \"@gt 0\" \"id:1099001,phase:5,pass,log,auditlog,msg:'haic-site $1 host %{REQUEST_HEADERS.host}'\""
+}
+
+render_waf_logrotate() {
+    cat <<EOF
+# Managed by haic-web – do not edit by hand.
+$WAF_LOG_DIR/*.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+}
+
+any_site_waf() {
+    local f
+    for f in "$STATE_DIR"/*.env; do
+        [ -e "$f" ] || continue
+        [ "$(site_waf "$(basename "$f" .env)")" = off ] || return 0
+    done
+    return 1
+}
+
+# Shared files of the WAF; the http-level include only while a site uses it.
+waf_write_global() {
+    install -d -o root -g root -m 755 "$WAF_DIR"
+    # nginx's master (root) opens the log before the workers start
+    install -d -o root -g adm -m 750 "$WAF_LOG_DIR"
+    local tmp
+    tmp=$(mktemp)
+    render_waf_main > "$tmp"
+    cmp -s "$tmp" "$WAF_DIR/main.conf" || install -o root -g root -m 644 "$tmp" "$WAF_DIR/main.conf"
+    printf '%s\n' "# Managed by haic-web – ModSecurity rules, loaded once; sites switch them on (site-waf)." \
+        "modsecurity_rules_file $WAF_DIR/main.conf;" > "$tmp"
+    cmp -s "$tmp" "$WAF_HTTP" || install -o root -g root -m 644 "$tmp" "$WAF_HTTP"
+    render_waf_logrotate > "$tmp"
+    cmp -s "$tmp" "$LOGROTATE_DIR/haic-waf" || install -o root -g root -m 644 "$tmp" "$LOGROTATE_DIR/haic-waf"
+    rm -f "$tmp"
+}
+
 # Writes vhost + pool for a site from its state, checks and reloads; restores
 # the previous files if a check fails.
 apply_site() { # <site>
@@ -791,7 +937,14 @@ apply_site() { # <site>
     layout=$(site_layout "$site")
     subdomains=$(site_subdomains "$site")
 
+    SITE_WAF=$(site_waf "$site")
+    if [ "$SITE_WAF" != off ] && ! waf_available; then
+        echo "warning: site $site: WAF $SITE_WAF configured but ModSecurity is not installed – WAF left out" >&2
+        SITE_WAF=off
+    fi
+
     local vhost="$NGINX_AVAILABLE/haic-$site.conf" link="$NGINX_ENABLED/haic-$site.conf"
+    local waf_site="$WAF_DIR/site-$site.conf"
     local pool="" old_php
     old_php=$(state_get "$site" php_applied 2>/dev/null || true)
     [ "$php" = none ] || pool="/etc/php/$php/fpm/pool.d/haic-$site.conf"
@@ -800,8 +953,15 @@ apply_site() { # <site>
     tmpdir=$(mktemp -d)
     [ -e "$vhost" ] && cp -p "$vhost" "$tmpdir/vhost.old"
     [ -n "$pool" ] && [ -e "$pool" ] && cp -p "$pool" "$tmpdir/pool.old"
+    [ -e "$waf_site" ] && cp -p "$waf_site" "$tmpdir/waf.old"
+    [ -e "$WAF_HTTP" ] && cp -p "$WAF_HTTP" "$tmpdir/wafhttp.old"
     backup_file "$vhost"
     [ -n "$pool" ] && backup_file "$pool"
+    if [ "$SITE_WAF" != off ]; then
+        waf_write_global
+        render_waf_site "$site" "$SITE_WAF" "$(state_get "$site" waf_exclude)" > "$tmpdir/waf.new"
+        install -o root -g root -m 644 "$tmpdir/waf.new" "$waf_site"
+    fi
 
     render_vhost "$site" "$php" "$cert" "$names" "$upload" "$layout" "$subdomains" > "$tmpdir/vhost.new"
     install -o root -g root -m 644 "$tmpdir/vhost.new" "$vhost"
@@ -822,10 +982,13 @@ apply_site() { # <site>
         if [ -n "$pool" ]; then
             if [ -e "$tmpdir/pool.old" ]; then cp -p "$tmpdir/pool.old" "$pool"; else rm -f "$pool"; fi
         fi
+        if [ -e "$tmpdir/waf.old" ]; then cp -p "$tmpdir/waf.old" "$waf_site"; else rm -f "$waf_site"; fi
+        if [ -e "$tmpdir/wafhttp.old" ]; then cp -p "$tmpdir/wafhttp.old" "$WAF_HTTP"; else rm -f "$WAF_HTTP"; fi
         rm -rf "$tmpdir"
         return 1
     fi
     rm -rf "$tmpdir"
+    [ "$SITE_WAF" != off ] || rm -f "$waf_site"
 
     # PHP version changed: remove the pool of the previous version.
     if [ -n "$old_php" ] && [ "$old_php" != none ] && [ "$old_php" != "$php" ]; then
@@ -958,18 +1121,151 @@ EOF
     echo "nginx: haic defaults active (unknown hosts dropped), sites: $(find "$STATE_DIR" -maxdepth 1 -name '*.env' | wc -l), proxies: $(find "$PROXY_DIR" -maxdepth 1 -name '*.env' 2>/dev/null | wc -l)"
 }
 
+cmd_site_waf() {
+    [ $# -eq 2 ] || die "usage: haic-web site-waf <site> off|detect|block"
+    norm_site "$1"
+    local site=$REPLY mode=$2 old
+    case "$mode" in off|detect|block) ;; *) die "expected off, detect or block: $mode" ;; esac
+    [ "$dry_run" = 0 ] || die "site-waf has no dry run"
+    require_tools
+    lock
+    require_site "$site"
+    [ "$mode" = off ] || waf_available \
+        || fail "ModSecurity is not installed – install libnginx-mod-http-modsecurity and modsecurity-crs (package_install) first"
+    if [ "$(site_waf "$site")" = "$mode" ]; then
+        echo "site $site: WAF already $mode"
+        return 0
+    fi
+    old=$(mktemp)
+    cp -p "$STATE_DIR/$site.env" "$old"
+    state_set "$site" waf "$mode"
+    if ! apply_site "$site"; then
+        cp -p "$old" "$STATE_DIR/$site.env"
+        rm -f "$old"
+        fail "configuration check failed, WAF of $site unchanged"
+    fi
+    rm -f "$old"
+    # the last site switched off: the rules need not be loaded any more
+    if [ "$mode" = off ] && [ -e "$WAF_HTTP" ] && ! any_site_waf; then
+        local keep
+        keep=$(mktemp)
+        cp -p "$WAF_HTTP" "$keep"
+        rm -f "$WAF_HTTP"
+        if nginx -t -q 2>/dev/null; then systemctl reload nginx; else cp -p "$keep" "$WAF_HTTP"; fi
+        rm -f "$keep"
+    fi
+    case "$mode" in
+        off)    echo "site $site: WAF off" ;;
+        detect) echo "site $site: WAF detect – nothing is blocked; matches in $WAF_LOG_DIR/$site.log (site-waf-report)" ;;
+        block)  echo "site $site: WAF block – matching requests get 403; matches in $WAF_LOG_DIR/$site.log" ;;
+    esac
+}
+
+cmd_site_waf_exclude() {
+    [ $# -eq 3 ] || die "usage: haic-web site-waf-exclude <site> add|del <rule-id>"
+    norm_site "$1"
+    local site=$REPLY op=$2 id=$3 cur new="" i old
+    case "$op" in add|del) ;; *) die "expected add or del: $op" ;; esac
+    [[ $id =~ ^[1-9][0-9]{5}$ ]] || die "invalid rule id: $id (six digits, e.g. 942100)"
+    case "$id" in 949110|959100|980130|200002|200003|200004|200005|200007)
+        die "rule $id is an evaluation or safety rule and cannot be excluded" ;; esac
+    [ "$dry_run" = 0 ] || die "site-waf-exclude has no dry run"
+    require_tools
+    lock
+    require_site "$site"
+    cur=$(state_get "$site" waf_exclude)
+    if [ "$op" = add ]; then
+        if grep -qxF "$id" <<<"$(tr ' ' '\n' <<<"$cur")"; then echo "rule $id already excluded on $site"; return 0; fi
+        [ "$(wc -w <<<"$cur")" -lt 50 ] || fail "at most 50 excluded rules per site"
+        new=$(echo $cur "$id")
+    else
+        grep -qxF "$id" <<<"$(tr ' ' '\n' <<<"$cur")" || { echo "rule $id is not excluded on $site"; return 0; }
+        for i in $cur; do [ "$i" = "$id" ] || new+="$i "; done
+        new=${new% }
+    fi
+    old=$(mktemp)
+    cp -p "$STATE_DIR/$site.env" "$old"
+    state_set "$site" waf_exclude "$new"
+    if ! apply_site "$site"; then
+        cp -p "$old" "$STATE_DIR/$site.env"
+        rm -f "$old"
+        fail "configuration check failed, exclusions of $site unchanged"
+    fi
+    rm -f "$old"
+    echo "site $site: excluded WAF rules: ${new:-none}"
+}
+
+# Summary of the WAF log of a site: what matched, where, from whom.
+cmd_site_waf_report() {
+    [ $# -eq 1 ] || die "usage: haic-web site-waf-report <site>"
+    norm_site "$1"
+    local site=$REPLY log
+    [ "$dry_run" = 0 ] || die "site-waf-report has no dry run"
+    require_site "$site"
+    log="$WAF_LOG_DIR/audit.log"
+    echo "mode=$(site_waf "$site")"
+    echo "excluded=$(v=$(state_get "$site" waf_exclude); echo "${v:-none}")"
+    [ -s "$log" ] || { echo "matches=0 (no entries in $log yet)"; return 0; }
+    waf_summary "$site" < "$log"
+}
+
+# Entries of one site (tag rule 1099001). Prints rule ids, messages, field
+# names and paths without query strings – never the matched values.
+waf_summary() { # <site> ; audit log (JSON lines) on stdin
+    perl -MJSON::PP -e '
+        my $site = shift;
+        my (%rule, %msg, %fields, %path, %ip, %host, @last, $n, $over, $first, $lastts);
+        my $json = JSON::PP->new;
+        my %summary = map { $_ => 1 } qw(949110 959100 980130 980140 1099001);
+        while (my $line = <STDIN>) {
+            next unless index($line, "haic-site $site host") >= 0;
+            my $d = eval { $json->decode($line) } or next;
+            my $t = $d->{transaction} or next;
+            my ($h) = map { $_->{message} =~ /^haic-site \Q$site\E host (\S*)$/ ? ($1) : () } @{ $t->{messages} || [] };
+            defined $h or next;
+            $n++;
+            $first //= $t->{time_stamp}; $lastts = $t->{time_stamp};
+            my $p = $t->{request}{uri} // "?"; $p =~ s/\?.*//s; $p = substr($p, 0, 100);
+            my $c = $t->{client_ip} // "?";
+            my (@ids, $exceeded);
+            for my $m (@{ $t->{messages} || [] }) {
+                my $id = $m->{details}{ruleId} // next;
+                if ($summary{$id}) { $exceeded = 1 if $id eq "949110" || $id eq "959100"; next }
+                push @ids, $id; $rule{$id}++;
+                $msg{$id} //= substr($m->{message} // "", 0, 80);
+                if (($m->{details}{data} // "") =~ /found within ([A-Z_]+(?::[^:\s]{1,60})?)/) { $fields{$id}{$1} = 1 }
+            }
+            $over++ if $exceeded;
+            $path{"$h$p"}++; $ip{$c}++; $host{$h}++;
+            push @last, sprintf("%s %s %s %s%s %s%s", $t->{time_stamp} // "?", $c, $t->{request}{method} // "?", $h, $p,
+                join(",", @ids) || "-", $exceeded ? " (over threshold)" : "");
+            shift @last if @last > 8;
+        }
+        my $top = sub { my ($hr, $k) = @_; my @s = sort { $hr->{$b} <=> $hr->{$a} || $a cmp $b } keys %$hr; @s[0 .. ($#s < $k - 1 ? $#s : $k - 1)] };
+        print "matches=", $n // 0, " (requests with a rule match)\n";
+        print "over_threshold=", $over // 0, " (blocked in block mode, would be blocked in detect mode)\n";
+        exit 0 unless $n;
+        print "period=$first .. $lastts\n";
+        print "### rules (count id message [fields])\n";
+        printf "%6d %s %s [%s]\n", $rule{$_}, $_, $msg{$_}, join(" ", sort keys %{ $fields{$_} || {} }) for $top->(\%rule, 15);
+        print "### paths (host+path, no query)\n"; printf "%6d %s\n", $path{$_}, $_ for $top->(\%path, 10);
+        print "### clients\n"; printf "%6d %s\n", $ip{$_}, $_ for $top->(\%ip, 10);
+        print "### latest\n"; print "$_\n" for @last;
+    ' "$1"
+}
+
 cmd_site_list() {
     [ $# -eq 0 ] || die "usage: haic-web site-list"
     local f site
     for f in "$STATE_DIR"/*.env; do
         [ -e "$f" ] || continue
         site=$(basename "$f" .env)
-        printf '%s php=%s memory=%sM upload=%sM workers=%s layout=%s subdomains=%s cert=%s aliases=%s\n' "$site" \
+        printf '%s php=%s memory=%sM upload=%sM workers=%s layout=%s subdomains=%s waf=%s cert=%s aliases=%s\n' "$site" \
             "$(state_get "$site" php)" \
             "$(v=$(state_get "$site" php_memory); echo "${v:-$DEFAULT_MEMORY}")" \
             "$(v=$(state_get "$site" php_upload); echo "${v:-$DEFAULT_UPLOAD}")" \
             "$(v=$(state_get "$site" php_workers); echo "${v:-$DEFAULT_WORKERS}")" \
-            "$(site_layout "$site")" "$(site_subdomains "$site")" \
+            "$(site_layout "$site")" "$(site_subdomains "$site")" "$(site_waf "$site")" \
             "$(state_get "$site" cert)" "$(state_get "$site" aliases)"
     done
 }
@@ -1827,10 +2123,10 @@ cmd_sftp_db_tunnel() {
     fi
 }
 
-[ $# -ge 1 ] || die "usage: haic-web setup|conf-sync|conf-check|proxy-set|proxy-list|proxy-del|site-list|site-show|site-add|site-php|site-tls|site-subdomains|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
+[ $# -ge 1 ] || die "usage: haic-web setup|conf-sync|conf-check|proxy-set|proxy-list|proxy-del|site-list|site-show|site-add|site-php|site-tls|site-subdomains|site-waf|site-waf-exclude|site-waf-report|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
 action=$1
 shift
-case "$action" in setup|proxy-set|proxy-del|site-add|site-php|site-tls|site-subdomains|site-del|site-purge|sftp-setup|sftp-key-add|sftp-key-del|sftp-db-tunnel) audit "haic-web $action $*" ;; esac
+case "$action" in setup|proxy-set|proxy-del|site-add|site-php|site-tls|site-subdomains|site-waf|site-waf-exclude|site-del|site-purge|sftp-setup|sftp-key-add|sftp-key-del|sftp-db-tunnel) audit "haic-web $action $*" ;; esac
 case "$action" in
     setup)     cmd_setup "$@" ;;
     site-list) cmd_site_list "$@" ;;
@@ -1839,6 +2135,9 @@ case "$action" in
     site-php)  cmd_site_php "$@" ;;
     site-tls)  cmd_site_tls "$@" ;;
     site-subdomains) cmd_site_subdomains "$@" ;;
+    site-waf)         cmd_site_waf "$@" ;;
+    site-waf-exclude) cmd_site_waf_exclude "$@" ;;
+    site-waf-report)  cmd_site_waf_report "$@" ;;
     conf-sync)  cmd_conf_sync "$@" ;;
     proxy-set)  cmd_proxy_set "$@" ;;
     proxy-list) cmd_proxy_list "$@" ;;
