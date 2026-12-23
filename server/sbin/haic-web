@@ -1156,8 +1156,8 @@ cmd_site_waf() {
     fi
     case "$mode" in
         off)    echo "site $site: WAF off" ;;
-        detect) echo "site $site: WAF detect – nothing is blocked; matches in $WAF_LOG_DIR/$site.log (site-waf-report)" ;;
-        block)  echo "site $site: WAF block – matching requests get 403; matches in $WAF_LOG_DIR/$site.log" ;;
+        detect) echo "site $site: WAF detect – nothing is blocked; matches in site-waf-report ($WAF_LOG_DIR/audit.log)" ;;
+        block)  echo "site $site: WAF block – matching requests get 403; matches in site-waf-report ($WAF_LOG_DIR/audit.log)" ;;
     esac
 }
 
