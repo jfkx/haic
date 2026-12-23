@@ -99,3 +99,31 @@ def test_packages_allowed():
 def test_messages_name_the_shared_log():
     src = WEB.read_text()
     assert "$WAF_LOG_DIR/$site.log" not in src           # there is no per-site log (ModSecurity ignores it)
+
+
+def test_raw_audit_spool_is_kept_briefly():
+    src = WEB.read_text()
+    rot = src[src.index("render_waf_logrotate() {"):]
+    rot = rot[:rot.index("\nEOF\n")]
+    assert "    daily" in rot and "    rotate 2" in rot and "weekly" not in rot
+
+
+def test_body_spool_is_on_disk_not_tmp():
+    main = fn("render_waf_main")
+    assert "SecTmpDir /var/cache/haic-waf/tmp/" in main and "SecTmpDir /tmp/" not in main
+
+
+def test_site_rules_body_limits_only_with_a_limit():
+    assert "SecRequestBodyLimit" not in fn("render_waf_site", "a.cz", "block", "")
+    assert "SecRequestBodyLimit 75497472" in fn("render_waf_site", "a.cz", "block", "", "75497472")
+
+
+def test_access_log_keeps_no_query_strings_or_full_referrers():
+    src = WEB.read_text()
+    line = next(l for l in src.splitlines() if l.startswith("LOG_FORMAT_LINE="))
+    assert '"$request_method $haic_path $server_protocol"' in line and '"$haic_referer"' in line
+    assert '"$request"' not in line and "$http_referer" not in line and "$uri" not in line
+    maps = src.split("LOG_MAPS='", 1)[1].split("'", 1)[0]
+    assert "map $request_uri $haic_path" in maps and "[^?]*" in maps       # original path, query cut off
+    assert "map $http_referer $haic_referer" in maps and "https?://[^/?#]+" in maps
+    assert 'printf \'%s\\n\' "$LOG_MAPS" "$LOG_FORMAT_LINE"' in src

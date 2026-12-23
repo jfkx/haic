@@ -104,7 +104,8 @@
 # switched on per site: detect = log what would be blocked, block = refuse it
 # (403). Start with detect, read site-waf-report, exclude rules that hit
 # legitimate requests (site-waf-exclude), then block. Matches go to one
-# root-only log, /var/log/haic-waf/audit.log (JSON, one line per request,
+# root-only spool kept briefly (daily rotation, two old days),
+# /var/log/haic-waf/audit.log (JSON, one line per request,
 # tagged "haic-site <site> host <hostname>"); it holds no headers, bodies or
 # responses (no cookies, no page content), but the rule messages quote the
 # matched value – site-waf-report shows rules, fields and paths, never values.
@@ -147,6 +148,7 @@ NGINX_USER_CONF=/etc/nginx/haic-conf
 WAF_DIR=/etc/nginx/haic-waf
 WAF_HTTP=/etc/nginx/conf.d/haic-waf.conf
 WAF_LOG_DIR=/var/log/haic-waf
+WAF_CACHE=/var/cache/haic-waf
 WAF_MODULE=/usr/lib/nginx/modules/ngx_http_modsecurity_module.so
 WAF_CRS=/usr/share/modsecurity-crs/rules
 CONF_STATE=$STATE_DIR/conf
@@ -410,7 +412,13 @@ DEFAULT_UPLOAD=64
 DEFAULT_WORKERS=10
 # nginx access log format: combined + the host (subdomains share one log).
 # The host goes last so that fail2ban's prefix-anchored filters still match.
-LOG_FORMAT_LINE='log_format haic '"'"'$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" "$host"'"'"';'
+# Access logs keep the requested path without its query string and only the
+# origin of the referrer – URLs can carry tokens. $request_uri is the
+# original target ($uri would be /index.php after try_files, and the
+# scanner jails need the path the client asked for).
+LOG_MAPS='map $request_uri $haic_path { ~^(?<haic_p>[^?]*) $haic_p; default -; }
+map $http_referer $haic_referer { ~^(?<haic_r>https?://[^/?#]+) $haic_r; default -; }'
+LOG_FORMAT_LINE='log_format haic '"'"'$remote_addr - $remote_user [$time_local] "$request_method $haic_path $server_protocol" $status $body_bytes_sent "$haic_referer" "$http_user_agent" "$host"'"'"';'
 
 # <name> <value> – sets REPLY or dies
 check_limit() {
@@ -885,8 +893,10 @@ SecRule TX:/^MSC_/ "!@streq 0" "id:200005,phase:2,t:none,deny,msg:'ModSecurity i
 # matching, no response body ends up in the audit log either.
 SecResponseBodyAccess Off
 SecResponseBodyMimeType text/none
-SecTmpDir /tmp/
-SecDataDir /tmp/
+# request bodies above the in-memory limit are spooled here (on disk – /tmp
+# is a RAM disk on Debian 13); deleted after each request
+SecTmpDir /var/cache/haic-waf/tmp/
+SecDataDir /var/cache/haic-waf/tmp/
 # Audit log: only requests that matched a rule, without headers and bodies
 # (no cookies, form data or page content); every site tags its entries.
 SecAuditEngine RelevantOnly
@@ -907,9 +917,15 @@ Include /etc/modsecurity/crs/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf
 EOF
 }
 
-render_waf_site() { # <site> <detect|block> <excluded rule ids>
+render_waf_site() { # <site> <detect|block> <excluded rule ids> <body limit bytes>
     echo "# Managed by haic-web (site-waf) – do not edit by hand."
     echo "SecRuleEngine $([ "$2" = block ] && echo On || echo DetectionOnly)"
+    if [ -n "${4:-}" ]; then
+        echo "# request bodies are inspected completely up to the site's nginx limit"
+        echo "# (client_max_body_size) – larger ones get nginx's 413 before the WAF"
+        echo "SecRequestBodyLimit $4"
+        echo "SecRequestBodyNoFilesLimit $4"
+    fi
     local id
     for id in $3; do
         echo "SecRuleRemoveById $id"
@@ -918,12 +934,15 @@ render_waf_site() { # <site> <detect|block> <excluded rule ids>
     echo "SecRule TX:ANOMALY_SCORE|REQBODY_ERROR|MULTIPART_STRICT_ERROR \"@gt 0\" \"id:1099001,phase:5,pass,log,auditlog,msg:'haic-site $1 host %{REQUEST_HEADERS.host}'\""
 }
 
+# The raw audit log is a local spool: it can hold matched values and query
+# strings, so it is kept briefly (today plus two days); site-waf-report is
+# the sanitized view.
 render_waf_logrotate() {
     cat <<EOF
 # Managed by haic-web – do not edit by hand.
 $WAF_LOG_DIR/*.log {
-    weekly
-    rotate 8
+    daily
+    rotate 2
     compress
     delaycompress
     missingok
@@ -972,6 +991,7 @@ waf_write_global() {
     install -d -o root -g root -m 755 "$WAF_DIR" || return 1
     # nginx's master (root) opens the log before the workers start
     install -d -o root -g adm -m 750 "$WAF_LOG_DIR" || return 1
+    install -d -o www-data -g www-data -m 700 "$WAF_CACHE" "$WAF_CACHE/tmp" || return 1
     [ ! -e "$WAF_LOG_DIR/audit.log" ] || chmod 640 "$WAF_LOG_DIR/audit.log" || return 1
     local tmp rc=0
     tmp=$(mktemp) || return 1
@@ -1094,7 +1114,7 @@ apply_site() { # <site>
     if [ "$SITE_WAF" != off ]; then
         waf_write_global || wrote=0
         if [ "$wrote" = 1 ]; then
-            render_waf_site "$site" "$SITE_WAF" "$(state_get "$site" waf_exclude)" > "$tmpdir/waf.new" \
+            render_waf_site "$site" "$SITE_WAF" "$(state_get "$site" waf_exclude)" "$(( (upload + 8) * 1024 * 1024 ))" > "$tmpdir/waf.new" \
                 && install -o root -g root -m 644 "$tmpdir/waf.new" "$waf_site" || wrote=0
         fi
     fi
@@ -1211,7 +1231,7 @@ limit_req_zone $binary_remote_addr zone=haic_php:10m rate=10r/s;
 limit_req_status 429;
 
 EOF
-    printf '%s\n' "$LOG_FORMAT_LINE" >> "$tmp"
+    printf '%s\n' "$LOG_MAPS" "$LOG_FORMAT_LINE" >> "$tmp"
     cat >> "$tmp" <<'EOF'
 
 # Requests for unknown hosts are dropped (no default website).
@@ -1358,8 +1378,9 @@ cmd_site_waf_report() {
     log="$WAF_LOG_DIR/audit.log"
     echo "mode=$(site_waf "$site")"
     echo "excluded=$(v=$(state_get "$site" waf_exclude); echo "${v:-none}")"
-    [ -s "$log" ] || { echo "matches=0 (no entries in $log yet)"; return 0; }
-    waf_summary "$site" < "$log"
+    echo "covers=yesterday and today (the raw log is kept briefly)"
+    [ -s "$log" ] || [ -s "$log.1" ] || { echo "matches=0 (no entries in $log yet)"; return 0; }
+    cat "$log.1" "$log" 2>/dev/null | waf_summary "$site"
 }
 
 # Entries of one site (tag rule 1099001). Prints rule ids, messages, field
