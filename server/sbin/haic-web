@@ -1010,6 +1010,7 @@ apply_site() { # <site>
     layout=$(site_layout "$site")
     subdomains=$(site_subdomains "$site")
 
+    APPLY_UNCONFIRMED=0
     SITE_WAF=$(site_waf "$site")
     if [ "$SITE_WAF" != off ] && ! waf_available; then
         echo "haic-web: site $site: WAF $SITE_WAF configured, but ModSecurity (libnginx-mod-http-modsecurity, modsecurity-crs) is not available – nothing changed; reinstall it, or switch the WAF off (site-waf off)" >&2
@@ -1077,6 +1078,7 @@ apply_site() { # <site>
                 echo "haic-web: site $site: $why – the previous configuration is restored, nothing was reloaded" >&2
             fi
         else
+            APPLY_UNCONFIRMED=1
             keep="$BACKUP_DIR/failed-apply-$site-$(date +%Y%m%d-%H%M%S)"
             install -d -m 700 "$BACKUP_DIR" 2>/dev/null && mv "$tmpdir" "$keep" 2>/dev/null || keep=$tmpdir
             if [ "$restored" = 0 ]; then
@@ -1138,15 +1140,30 @@ apply_site() { # <site>
         abort_apply "reloading ${failed% } failed" 1
         return 1
     fi
+    # commit: record what is applied – while the snapshot still exists, so a
+    # failed write rolls the services back to the previous configuration
+    if ! { sed -i '/^php_applied=/d;/^waf_applied=/d' "$STATE_DIR/$site.env" \
+           && printf 'php_applied=%s\nwaf_applied=%s\n' "$php" "$SITE_WAF" >> "$STATE_DIR/$site.env"; }; then
+        abort_apply "recording the applied state failed" 1
+        return 1
+    fi
     rm -rf "$tmpdir"
     [ "$SITE_WAF" != off ] || rm -f "$waf_site" || true
-
-    # recorded only after everything succeeded
-    sed -i '/^php_applied=/d;/^waf_applied=/d' "$STATE_DIR/$site.env" \
-        && printf 'php_applied=%s\nwaf_applied=%s\n' "$php" "$SITE_WAF" >> "$STATE_DIR/$site.env" \
-        || { echo "haic-web: site $site: applied, but recording it in the state failed" >&2; return 1; }
     apply_logrotate "$site" "$user" || true
     return 0
+}
+
+# After a failed apply_site: put the caller's saved state back and fail.
+# "<what> unchanged" is said only when the rollback is confirmed – otherwise
+# the message says it is not.
+apply_failed() { # <site> <saved state copy|-> <what> (e.g. "WAF of example.cz")
+    local site=$1 old=$2 what=$3
+    if [ "$old" != - ]; then
+        cp -p "$old" "$STATE_DIR/$site.env" || { echo "haic-web: site $site: restoring its saved state failed" >&2; APPLY_UNCONFIRMED=1; }
+        rm -f "$old"
+    fi
+    [ "${APPLY_UNCONFIRMED:-0}" = 0 ] || fail "site $site: the change failed and rolling it back is NOT CONFIRMED – check the site now (see above)"
+    fail "$what unchanged (see above)"
 }
 
 apply_logrotate() { # <site> <user> – a broken logrotate config never blocks a site
@@ -1260,7 +1277,11 @@ EOF
         site=$(basename "$f" .env)
         web_group "$(state_get "$site" user)"
         if ! apply_site "$site"; then
-            echo "warning: site $site could not be updated, previous configuration kept" >&2
+            if [ "${APPLY_UNCONFIRMED:-0}" = 1 ]; then
+                echo "WARNING: site $site could not be updated, and rolling it back is NOT CONFIRMED – check it now (see above)" >&2
+            else
+                echo "warning: site $site could not be updated, previous configuration kept" >&2
+            fi
         fi
     done
     for f in "$PROXY_DIR"/*.env; do
@@ -1287,11 +1308,7 @@ cmd_site_waf() {
     old=$(mktemp)
     cp -p "$STATE_DIR/$site.env" "$old"
     state_set "$site" waf "$mode"
-    if ! apply_site "$site"; then
-        cp -p "$old" "$STATE_DIR/$site.env"
-        rm -f "$old"
-        fail "configuration check failed, WAF of $site unchanged"
-    fi
+    apply_site "$site" || apply_failed "$site" "$old" "WAF of $site"
     rm -f "$old"
     [ "$mode" != off ] || waf_prune_global || fail "site $site: WAF off, but the shared WAF rules could not be unloaded (see above)"
     case "$mode" in
@@ -1326,11 +1343,7 @@ cmd_site_waf_exclude() {
     old=$(mktemp)
     cp -p "$STATE_DIR/$site.env" "$old"
     state_set "$site" waf_exclude "$new"
-    if ! apply_site "$site"; then
-        cp -p "$old" "$STATE_DIR/$site.env"
-        rm -f "$old"
-        fail "configuration check failed, exclusions of $site unchanged"
-    fi
+    apply_site "$site" || apply_failed "$site" "$old" "WAF exclusions of $site"
     rm -f "$old"
     echo "site $site: excluded WAF rules: ${new:-none}"
 }
@@ -1583,8 +1596,9 @@ cmd_site_add() {
     printf 'site=%s\nuser=%s\nphp=%s\naliases=%s\ncert=%s\nphp_memory=%s\nphp_upload=%s\nphp_workers=%s\nlayout=%s\nsubdomains=%s\n' \
         "$site" "$user" "$php" "${aliases[*]}" "$cert" "$memory" "$upload" "$workers" "$layout" "$subdomains" > "$STATE_DIR/$site.env"
     if ! apply_site "$site"; then
-        rm -f "$STATE_DIR/$site.env"
-        fail "configuration check failed, site $site not added (files and user kept)"
+        rm -f "$STATE_DIR/$site.env" || APPLY_UNCONFIRMED=1
+        [ "${APPLY_UNCONFIRMED:-0}" = 0 ] || fail "site $site: adding it failed and rolling it back is NOT CONFIRMED – check now (see above)"
+        fail "site $site not added (files and user kept; see above)"
     fi
     # fail2ban expands the log globs of its jails at (re)load only.
     if [ -f /etc/fail2ban/jail.d/haic.conf ]; then
@@ -1616,8 +1630,8 @@ cmd_site_tls() {
     fi
     sed -i "s/^cert=.*/cert=$cert/" "$STATE_DIR/$site.env"
     if ! apply_site "$site"; then
-        sed -i "s/^cert=.*/cert=$old/" "$STATE_DIR/$site.env"
-        fail "configuration check failed, TLS of $site unchanged"
+        sed -i "s/^cert=.*/cert=$old/" "$STATE_DIR/$site.env" || APPLY_UNCONFIRMED=1
+        apply_failed "$site" - "TLS of $site"
     fi
     echo "site $site: TLS ${cert:-off}"
 }
@@ -1655,11 +1669,7 @@ cmd_site_php() {
         sed -i "/^${c%%=*}=/d" "$f"
         echo "$c" >> "$f"
     done
-    if ! apply_site "$site"; then
-        cp -p "$old" "$f"
-        rm -f "$old"
-        fail "configuration check failed, PHP settings of $site unchanged"
-    fi
+    apply_site "$site" || apply_failed "$site" "$old" "PHP settings of $site"
     rm -f "$old"
     echo "site $site: PHP $(state_get "$site" php), memory $(state_get "$site" php_memory)M, upload $(state_get "$site" php_upload)M, workers $(state_get "$site" php_workers)"
 }
@@ -1697,13 +1707,11 @@ cmd_site_subdomains() {
     fi
     state_set "$site" subdomains "$want"
     if ! apply_site "$site"; then
-        cp -p "$old" "$f"
-        rm -f "$old"
         if [ "$moved" = 1 ]; then
-            mv "$dir/web/www/public" "$dir/public"
+            mv "$dir/web/www/public" "$dir/public" || APPLY_UNCONFIRMED=1
             rmdir "$dir/web/www" "$dir/web" 2>/dev/null || true
         fi
-        fail "configuration check failed, subdomains of $site unchanged"
+        apply_failed "$site" "$old" "subdomains of $site"
     fi
     rm -f "$old"
     [ "$moved" = 0 ] || echo "layout converted: $dir/public -> $dir/web/www/public (SFTP now starts in web/)"
@@ -1810,7 +1818,7 @@ conf_sync_site() { # <site>
         fi
     done
     if [ "$changed" = 1 ] && ! apply_site "$site"; then
-        echo "warning: site $site could not be updated after removing configs" >&2
+        echo "warning: site $site could not be updated after removing configs$([ "${APPLY_UNCONFIRMED:-0}" = 0 ] || echo ' – rollback NOT CONFIRMED, check it now')" >&2
     fi
     for d in "$SITES_ROOT/$site/web"/*; do
         name=$(basename "$d")
