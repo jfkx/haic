@@ -12,7 +12,8 @@ import pytest
 
 WEB = Path(__file__).resolve().parents[1] / "server" / "sbin" / "haic-web"
 FUNCS = ["cmd_site_del", "sftp_disable", "end_sessions", "backup_file", "state_get", "waf_prune_global",
-         "any_site_waf", "site_waf", "check_site_user"]
+         "any_site_waf", "site_waf", "check_site_user", "cmd_site_purge", "remove_from_group",
+         "remove_site_group"]
 
 STUBS = r'''
 die() { echo "die: $*" >&2; exit 2; }
@@ -26,15 +27,33 @@ php_fpm() { printf 'phpfpm_stub'; }
 phpfpm_stub() { log "php-fpm $*"; [ "${PHPFPM_T:-ok}" = ok ]; }
 systemctl() { log "systemctl $*"; case "$2" in nginx) [ "${RELOAD_NGINX:-ok}" = ok ] ;; php*) [ "${RELOAD_PHP:-ok}" = ok ] ;; esac; }
 pkill() { log "pkill $*"; }
-gpasswd() { log "gpasswd $*"; }
+gpasswd() {
+    log "gpasswd $*"
+    if [ "$1" = -d ] && [ -e "$ROOT/group-member" ]; then
+        tr ',' '\n' < "$ROOT/group-member" | grep -vx "$2" | paste -sd, - > "$ROOT/gm.tmp" || true
+        mv "$ROOT/gm.tmp" "$ROOT/group-member"
+    fi
+}
 getent() {
     case "$1" in
-        group) return 0 ;;
+        group)
+            [ "$2" = haic-sftp ] || [ "$2" = haic-dbtunnel ] && return 0
+            [ -e "$ROOT/group" ] || return 2
+            echo "$2:x:982:$(cat "$ROOT/group-member" 2>/dev/null)" ;;
         passwd) [ -n "${PASSWD_ENTRY:-}" ] && echo "$PASSWD_ENTRY" ;;
     esac
 }
-id() { [ "$1" = -nG ] && echo "w1 haic-sftp"; }
+id() { case "$1" in -nG) echo "w1 haic-sftp" ;; *) [ -n "${PASSWD_ENTRY:-}" ] ;; esac; }
+userdel() { log "userdel $*"; }
+groupdel() { log "groupdel $*"; rm -f "$ROOT/group"; }
+pgrep() { return 1; }
+sleep() { :; }
+site_user() { printf 'w%s' "$(printf '%s' "$1" | sha1sum | cut -c1-8)"; }
 '''
+
+
+def test_site_user_stub_matches_haic_web():
+    assert "site_user() { printf 'w%s' \"$(printf '%s' \"$1\" | sha1sum | cut -c1-8)\"; }" in WEB.read_text()
 
 
 def run(root: Path, fn: str, *args, **env):
@@ -46,14 +65,14 @@ def run(root: Path, fn: str, *args, **env):
 ROOT="{root}"; dry_run=0
 STATE_DIR=$ROOT/state; NGINX_AVAILABLE=$ROOT/avail; NGINX_ENABLED=$ROOT/enabled; PHP_ETC=$ROOT/php
 SFTP_KEYS=$ROOT/keys; SFTP_GROUP=haic-sftp; TUNNEL_GROUP=haic-dbtunnel; LOGROTATE_DIR=$ROOT/logrotate
-BACKUP_DIR=$ROOT/backup; NGINX_USER_CONF=$ROOT/userconf; CONF_STATE=$ROOT/confstate; SITES_ROOT=/srv/www
+BACKUP_DIR=$ROOT/backup; NGINX_USER_CONF=$ROOT/userconf; CONF_STATE=$ROOT/confstate; SITES_ROOT=${{SITES_ROOT_T:-/srv/www}}
 WAF_DIR=$ROOT/waf; WAF_HTTP=$ROOT/waf-http.conf
 {STUBS}
 {body}
 {fn} "$@"
 '''
     return subprocess.run(["bash", "-c", script, "x", *args], capture_output=True, text=True,
-                          env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", **env})
+                          env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", **{k: str(v) for k, v in env.items()}})
 
 
 @pytest.fixture
@@ -153,3 +172,38 @@ def test_tls_default_server_drops_unknown_hosts():
     block = src[src.index("listen 443 ssl default_server;"):]
     block = block[:block.index("}")]
     assert "ssl_reject_handshake on;" in block and "return 444;" in block
+
+
+
+def test_purge_removes_www_data_from_the_group_before_userdel(site):
+    (site / "state/a.cz.env").unlink()
+    srv = site / "srv"
+    (srv / "a.cz/web").mkdir(parents=True)
+    (site / "group").touch()
+    (site / "group-member").write_text("www-data")    # www-data is in the site group (web_group)
+    user = subprocess.run(["bash", "-c", "printf 'w%s' \"$(printf '%s' a.cz | sha1sum | cut -c1-8)\""],
+                          capture_output=True, text=True).stdout
+    res = run(site, "cmd_site_purge", "a.cz", SITES_ROOT_T=srv,
+              PASSWD_ENTRY=f"{user}:x:997:982:haic site a.cz:{srv}/a.cz:/usr/sbin/nologin")
+    assert res.returncode == 0, res.stderr
+    c = calls(site).splitlines()
+    assert c.index(f"gpasswd -d www-data {user}") < c.index(f"userdel {user}")
+    assert not (srv / "a.cz").exists() and list((site / "backup").glob("a.cz-files-*.tar.gz"))
+
+
+def test_purge_removes_a_leftover_group(site):
+    (site / "state/a.cz.env").unlink()
+    (site / "group").touch()
+    (site / "group-member").write_text("www-data")
+    res = run(site, "cmd_site_purge", "a.cz", SITES_ROOT_T=site / "srv")
+    assert res.returncode == 0, res.stderr
+    assert "leftover group" in res.stdout and not (site / "group").exists()
+    assert "userdel" not in calls(site)
+
+
+def test_purge_keeps_a_group_with_other_members(site):
+    (site / "group").touch()
+    (site / "group-member").write_text("www-data,someone")
+    res = run(site, "remove_site_group", "w1")
+    assert res.returncode == 1 and "still has members (someone)" in res.stderr
+    assert (site / "group").exists() and "groupdel" not in calls(site)
