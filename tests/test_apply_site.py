@@ -18,7 +18,7 @@ set -euo pipefail
 STATE_DIR=$ROOT/state; NGINX_AVAILABLE=$ROOT/avail; NGINX_ENABLED=$ROOT/enabled; NGINX_GLOBAL=$ROOT/global.conf
 WAF_DIR=$ROOT/waf; WAF_HTTP=$ROOT/conf.d/haic-waf.conf; WAF_LOG_DIR=$ROOT/waflog; LOGROTATE_DIR=$ROOT/logrotate
 BACKUP_DIR=$ROOT/backup; SITES_ROOT=$ROOT/srv; NGINX_USER_CONF=$ROOT/userconf; CONF_STATE=$ROOT/confstate
-PHP_ETC=$ROOT/php; PROXY_DIR=$ROOT/proxy
+PHP_ETC=$ROOT/php; PROXY_DIR=$ROOT/proxy; WAF_CACHE=$ROOT/wafcache
 log() { echo "$*" >> "$ROOT/calls"; }
 lock() { :; }
 require_tools() { :; }
@@ -303,3 +303,28 @@ def test_callers_say_unchanged_only_through_apply_failed():
     # no site caller prints its own "... of $site unchanged" any more
     assert not re.search(r'fail "[^"]*\$site unchanged', src)
     assert src.count("apply_failed \"$site\"") >= 5
+
+
+def test_site_rules_inspect_bodies_up_to_the_nginx_limit(root):
+    add_site(root, "a.cz", waf="detect")
+    assert apply(root, "a.cz").returncode == 0
+    rules = (root / "waf/site-a.cz.conf").read_text()
+    limit = (64 + 8) * 1024 * 1024                     # default upload 64 MB + 8 MB, = client_max_body_size
+    assert f"SecRequestBodyLimit {limit}" in rules and f"SecRequestBodyNoFilesLimit {limit}" in rules
+    assert "client_max_body_size 72m;" in vhost(root, "a.cz")
+    st = (root / "state/a.cz.env").read_text() + "php_upload=200\n"
+    (root / "state/a.cz.env").write_text(st)
+    assert apply(root, "a.cz").returncode == 0
+    assert f"SecRequestBodyLimit {208 * 1024 * 1024}" in (root / "waf/site-a.cz.conf").read_text()
+    assert (root / "wafcache/tmp").is_dir()
+
+
+def test_report_covers_yesterday_and_today(root):
+    sample = (Path(__file__).parent / "data" / "waf-audit.jsonl").read_text().splitlines(keepends=True)
+    add_site(root, "example.cz", waf="detect")
+    (root / "waflog").mkdir()
+    (root / "waflog/audit.log.1").write_text("".join(sample[:2]))
+    (root / "waflog/audit.log").write_text("".join(sample[2:]))
+    res = sh(root, "cmd_site_waf_report example.cz")
+    assert res.returncode == 0, res.stderr
+    assert "matches=4" in res.stdout and "covers=yesterday and today" in res.stdout
