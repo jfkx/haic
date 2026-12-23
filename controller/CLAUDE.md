@@ -378,6 +378,14 @@ zones live on the dns-primary – the same server or another one.
   server until changed – never a pen tester's address. `guard_status`
   shows bans, `tail_log fail2ban` the details, `guard_unban` lifts a ban
   (e.g. a customer who locked himself out via SSH/SFTP).
+- Web application firewall per site (`site_waf`: off / detect / block;
+  ModSecurity + OWASP CRS, packages `libnginx-mod-http-modsecurity` and
+  `modsecurity-crs` via `package_install` – ask first). Always start with
+  `detect`; after some real traffic read `site_waf_report` (rules, fields,
+  paths – never values), exclude rules that hit the site's legitimate use
+  with `site_waf_exclude` (e.g. a CMS editor posting HTML), and switch to
+  `block` only with the user's OK. In block mode a false positive is a 403
+  for a visitor – when a customer reports one, check the report first.
 - PHP of every site is rate limited per client address (`web_setup`: about
   10 requests/s, bursts of 40, then HTTP 429; static files unlimited). A
   customer whose app legitimately needs more (an API hammered by one client
