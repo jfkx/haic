@@ -131,9 +131,15 @@ def test_failed_reload_is_an_error_and_a_retry_finishes(site, failing, service):
     res = run(site, "cmd_site_del", "a.cz", **failing)
     assert res.returncode == 1 and f"reloading {service} failed" in res.stderr
     assert present(site) == {"state": True, "vhost": False, "link": False, "pool": False, "key": False}
+    (site / "calls").unlink()
     res = run(site, "cmd_site_del", "a.cz")                        # retry once the service is fixed
     assert res.returncode == 0, res.stderr
     assert not any(present(site).values())
+    # the retry must reload both services itself: the running PHP-FPM / nginx
+    # still have the old pool / vhost loaded although the files are gone
+    retry = calls(site)
+    assert "systemctl reload nginx" in retry and "systemctl reload php8.4-fpm" in retry
+    assert "php-fpm -t" in retry
 
 
 @pytest.mark.parametrize("entry, ok", [
@@ -207,3 +213,11 @@ def test_purge_keeps_a_group_with_other_members(site):
     res = run(site, "remove_site_group", "w1")
     assert res.returncode == 1 and "still has members (someone)" in res.stderr
     assert (site / "group").exists() and "groupdel" not in calls(site)
+
+
+def test_static_site_does_not_touch_php_fpm(site):
+    (site / "state/a.cz.env").write_text("site=a.cz\nuser=w1\nphp=none\n")
+    res = run(site, "cmd_site_del", "a.cz")
+    assert res.returncode == 0, res.stderr
+    c = calls(site)
+    assert "php-fpm" not in c and "systemctl reload nginx" in c
