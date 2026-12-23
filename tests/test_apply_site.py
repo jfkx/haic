@@ -41,6 +41,13 @@ install() {
     if [ -n "${FAIL_INSTALL:-}" ] && [[ ${a[-1]} == *"$FAIL_INSTALL"* ]]; then log "install failed ${a[-1]}"; return 1; fi
     command install "${a[@]}"
 }
+sed() {
+    # FAIL_STATE_RECORD=1: recording the applied state (after the reloads) fails
+    if [ -n "${FAIL_STATE_RECORD:-}" ] && [ "$2" = '/^php_applied=/d;/^waf_applied=/d' ]; then
+        log "state record failed"; return 1
+    fi
+    command sed "$@"
+}
 cp() {
     # FAIL_RESTORE=<substring of the target>: copying a saved file back fails
     if [ -n "${FAIL_RESTORE:-}" ] && [[ ${*: -1} == *"$FAIL_RESTORE"* ]] && [[ ${*: -2:1} == *.old ]]; then
@@ -261,3 +268,38 @@ def test_applied_mode_is_recorded_only_after_success(root):
 def test_audit_log_is_not_world_readable():
     src = WEB.read_text()
     assert "SecAuditLogFileMode 0640" in src and 'chmod 640 "$WAF_LOG_DIR/audit.log"' in src
+
+
+def test_failed_state_record_after_reload_rolls_back(root):
+    add_site(root, "a.cz", waf="detect")
+    assert apply(root, "a.cz").returncode == 0
+    res = sh(root, "cmd_site_waf a.cz block", FAIL_STATE_RECORD=1)
+    assert res.returncode == 1
+    assert "recording the applied state failed – the previous configuration is restored and active again" in res.stderr
+    assert "WAF of a.cz unchanged" in res.stderr                       # said only after the confirmed rollback
+    assert "waf=detect" in (root / "state/a.cz.env").read_text()       # saved mode
+    assert engine(root) == "DetectionOnly"                              # generated rules back
+    c = calls(root)
+    assert c.count("systemctl reload nginx") == 2                       # applied, then rolled back
+    assert c.index("state record failed") < c.rindex("systemctl reload nginx")
+    assert not list((root / "backup").glob("failed-apply-*"))          # confirmed: no snapshot needed
+
+
+def test_failed_state_record_and_failed_rollback_is_never_unchanged(root):
+    add_site(root, "a.cz", waf="detect")
+    assert apply(root, "a.cz").returncode == 0
+    # reload 1 = applying block (ok), state record fails, reload 2 = rollback (fails)
+    res = sh(root, "cmd_site_waf a.cz block", FAIL_STATE_RECORD=1, FAIL_RELOAD="nginx", FAIL_AT="2")
+    assert res.returncode == 1
+    assert "CHECK nginx/PHP-FPM NOW" in res.stderr and "NOT CONFIRMED" in res.stderr
+    assert "unchanged" not in res.stderr
+    kept = list((root / "backup").glob("failed-apply-a.cz-*"))
+    assert kept and "DetectionOnly" in (kept[0] / "waf.old").read_text()   # recovery record
+
+
+def test_callers_say_unchanged_only_through_apply_failed():
+    import re
+    src = WEB.read_text()
+    # no site caller prints its own "... of $site unchanged" any more
+    assert not re.search(r'fail "[^"]*\$site unchanged', src)
+    assert src.count("apply_failed \"$site\"") >= 5
