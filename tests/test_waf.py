@@ -8,7 +8,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "server" / "sbin" / "haic-web"
-SAMPLE = ROOT / "tests" / "data" / "waf-audit.log"   # recorded with Debian 13's ModSecurity, detect mode
+SAMPLE = ROOT / "tests" / "data" / "waf-audit.jsonl"   # recorded with Debian 13's ModSecurity, detect mode
 
 
 def web(*args, waf=None):
