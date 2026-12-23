@@ -136,6 +136,7 @@ BACKUP_DIR=/var/backups/haic/web
 SFTP_GROUP=haic-sftp
 TUNNEL_GROUP=haic-dbtunnel
 SFTP_KEYS=/etc/ssh/haic-sftp-keys
+PHP_ETC=/etc/php
 SSHD_DROPIN=/etc/ssh/sshd_config.d/haic-sftp.conf
 LOGROTATE_DIR=/etc/logrotate.d
 PROXY_DIR=/var/lib/haic/web/proxy
@@ -449,6 +450,28 @@ norm_alias() {
 valid_cert_name() { [[ $1 =~ $CERT_NAME_RE && $1 != *..* ]]; }
 
 site_user() { printf 'w%s' "$(printf '%s' "$1" | sha1sum | cut -c1-8)"; }
+
+# The Unix user of a site is never shared: an existing user is taken over
+# only if haic created it for this very site (useradd --comment "haic site
+# <site>", home /srv/www/<site>) and no other site's state names it – a
+# hash collision or a foreign account of that name is refused.
+check_site_user() { # <site> <user>
+    local ent f
+    if ent=$(getent passwd "$2"); then
+        [ "$(cut -d: -f5 <<<"$ent")" = "haic site $1" ] && [ "$(cut -d: -f6 <<<"$ent")" = "$SITES_ROOT/$1" ] \
+            || fail "user $2 exists but is not the user of site $1 ($(cut -d: -f5,6 <<<"$ent")) – refusing to share it"
+    fi
+    for f in "$STATE_DIR"/*.env; do
+        [ -e "$f" ] && [ "$(basename "$f" .env)" != "$1" ] || continue
+        ! grep -qx "user=$2" "$f" || fail "user $2 already belongs to site $(basename "$f" .env)"
+    done
+}
+
+# Ends open SSH/SFTP sessions of a site user (its sshd-session processes) –
+# removing keys and groups alone keeps established sessions alive.
+end_sessions() { # <user>
+    pkill -TERM -u "$1" -f '^sshd' 2>/dev/null || true
+}
 
 # ------------------------------------------------------------- rendering
 
@@ -903,6 +926,17 @@ any_site_waf() {
     return 1
 }
 
+# No site uses the WAF any more: the rules need not be loaded.
+waf_prune_global() {
+    [ -e "$WAF_HTTP" ] && ! any_site_waf || return 0
+    local keep
+    keep=$(mktemp)
+    cp -p "$WAF_HTTP" "$keep"
+    rm -f "$WAF_HTTP"
+    if nginx -t -q 2>/dev/null; then systemctl reload nginx || true; else cp -p "$keep" "$WAF_HTTP"; fi
+    rm -f "$keep"
+}
+
 # Shared files of the WAF; the http-level include only while a site uses it.
 waf_write_global() {
     install -d -o root -g root -m 755 "$WAF_DIR"
@@ -1059,11 +1093,14 @@ server {
     return 444;
 }
 
+# Unknown SNI: no handshake. A known SNI with a Host no site serves lands
+# here too – dropped like on port 80 (nginx's stock page otherwise).
 server {
     listen 443 ssl default_server;
     listen [::]:443 ssl default_server;
     server_name _;
     ssl_reject_handshake on;
+    return 444;
 }
 EOF
     local old_global="" old_default=""
@@ -1145,15 +1182,7 @@ cmd_site_waf() {
         fail "configuration check failed, WAF of $site unchanged"
     fi
     rm -f "$old"
-    # the last site switched off: the rules need not be loaded any more
-    if [ "$mode" = off ] && [ -e "$WAF_HTTP" ] && ! any_site_waf; then
-        local keep
-        keep=$(mktemp)
-        cp -p "$WAF_HTTP" "$keep"
-        rm -f "$WAF_HTTP"
-        if nginx -t -q 2>/dev/null; then systemctl reload nginx; else cp -p "$keep" "$WAF_HTTP"; fi
-        rm -f "$keep"
-    fi
+    [ "$mode" != off ] || waf_prune_global
     case "$mode" in
         off)    echo "site $site: WAF off" ;;
         detect) echo "site $site: WAF detect – nothing is blocked; matches in site-waf-report ($WAF_LOG_DIR/audit.log)" ;;
@@ -1419,6 +1448,7 @@ cmd_site_add() {
     [ -z "$cert" ] || check_cert "$cert" "${all_names[@]}"
     [ -z "$cert" ] || [ "$subdomains" = off ] || check_wildcard_cert "$cert" "$site"
 
+    check_site_user "$site" "$user"
     if ! id "$user" >/dev/null 2>&1; then
         useradd --system --no-create-home --home-dir "$SITES_ROOT/$site" \
             --shell /usr/sbin/nologin --comment "haic site $site" "$user"
@@ -1898,6 +1928,10 @@ cmd_site_purge() {
     local dbs
     dbs=$(grep -lx "site=$site" /var/lib/haic/db/*.env 2>/dev/null | xargs -r -n1 basename | sed 's/\.env$//' | tr '\n' ' ' || true)
     [ -z "$dbs" ] || fail "databases of $site still exist: $dbs– remove them first (haic-db del)"
+    check_site_user "$site" "$user"
+    sftp_disable "$user"
+    end_sessions "$user"
+    sleep 1
     if id "$user" >/dev/null 2>&1 && pgrep -u "$user" >/dev/null 2>&1; then
         fail "processes of $user are still running"
     fi
@@ -1920,34 +1954,63 @@ cmd_site_purge() {
     echo "site $site purged: $dir and user $user removed; files archived in $archive ($(du -h "$archive" | cut -f1))"
 }
 
+# Removes a site from nginx and PHP-FPM; files, user and databases stay.
+# Access goes first (SFTP keys, groups, open sessions). The site's files are
+# then moved aside and both configurations checked before anything is
+# reloaded – a failed check restores them. A failed reload keeps the state,
+# so running site-del again finishes the removal.
 cmd_site_del() {
     [ $# -eq 1 ] || die "usage: haic-web site-del <site>"
     norm_site "$1"
-    local site=$REPLY php
+    local site=$REPLY php user
     [ "$dry_run" = 0 ] || die "site-del has no dry run"
     require_tools
     lock
     [ -f "$STATE_DIR/$site.env" ] || fail "no such site: $site"
     php=$(state_get "$site" php)
-    local vhost="$NGINX_AVAILABLE/haic-$site.conf" pool="/etc/php/$php/fpm/pool.d/haic-$site.conf"
-    backup_file "$vhost"
+    user=$(state_get "$site" user)
+    local vhost="$NGINX_AVAILABLE/haic-$site.conf" link="$NGINX_ENABLED/haic-$site.conf" pool=""
+    [ "$php" = none ] || pool="$PHP_ETC/$php/fpm/pool.d/haic-$site.conf"
     backup_file "$STATE_DIR/$site.env"
-    rm -f "$NGINX_ENABLED/haic-$site.conf" "$vhost"
-    if [ "$php" != none ] && [ -e "$pool" ]; then
-        backup_file "$pool"
-        rm -f "$pool"
-        systemctl reload "php$php-fpm" || true
+
+    # 1) access
+    [ -z "$user" ] || { sftp_disable "$user"; end_sessions "$user"; }
+
+    # 2) stage and check
+    local tmpdir ok=1
+    tmpdir=$(mktemp -d)
+    if [ -e "$vhost" ]; then backup_file "$vhost"; mv "$vhost" "$tmpdir/vhost"; fi
+    if [ -L "$link" ] || [ -e "$link" ]; then rm -f "$link"; touch "$tmpdir/link"; fi
+    if [ -n "$pool" ] && [ -e "$pool" ]; then backup_file "$pool"; mv "$pool" "$tmpdir/pool"; fi
+    nginx -t -q 2>"$tmpdir/err" || ok=0
+    if [ "$ok" = 1 ] && [ -e "$tmpdir/pool" ]; then
+        "$(php_fpm "$php")" -t 2>>"$tmpdir/err" >/dev/null || ok=0
     fi
-    nginx -t -q || fail "nginx configuration check failed after removing $site"
-    systemctl reload nginx
-    sftp_disable "$(state_get "$site" user)"
+    if [ "$ok" = 0 ]; then
+        cat "$tmpdir/err" >&2 || true
+        [ ! -e "$tmpdir/vhost" ] || mv "$tmpdir/vhost" "$vhost"
+        [ ! -e "$tmpdir/link" ] || ln -sfn "$vhost" "$link"
+        [ ! -e "$tmpdir/pool" ] || mv "$tmpdir/pool" "$pool"
+        rm -rf "$tmpdir"
+        fail "configuration check failed without $site – its configuration is restored; SFTP access stays revoked (sftp-key-add restores it)"
+    fi
+
+    # 3) apply – both reloads must succeed
+    local failed=""
+    systemctl reload nginx || failed+="nginx "
+    if [ -e "$tmpdir/pool" ]; then systemctl reload "php$php-fpm" || failed+="php$php-fpm "; fi
+    rm -rf "$tmpdir"
+    [ -z "$failed" ] || fail "site $site: configuration removed, but reloading ${failed% } failed – check the service, then run site-del again (state kept)"
+
+    # 4) remaining state
     if [ -e "$LOGROTATE_DIR/haic-site-$site" ]; then
         backup_file "$LOGROTATE_DIR/haic-site-$site"
         rm -f "$LOGROTATE_DIR/haic-site-$site"
     fi
-    rm -f "$STATE_DIR/$site.env"
+    rm -f "$STATE_DIR/$site.env" "$WAF_DIR/site-$site.conf"
     rm -rf "${NGINX_USER_CONF:?}/$site" "${CONF_STATE:?}/$site"
-    echo "site $site removed from nginx/PHP-FPM; files in $SITES_ROOT/$site and user $(site_user "$site") kept"
+    waf_prune_global
+    echo "site $site removed from nginx/PHP-FPM; SFTP access revoked; files in $SITES_ROOT/$site and user $user kept"
     local dbs
     dbs=$(grep -lx "site=$site" /var/lib/haic/db/*.env 2>/dev/null | xargs -r -n1 basename | sed 's/\.env$//' | tr '\n' ' ' || true)
     [ -z "$dbs" ] || echo "databases of $site are kept too: $dbs(haic-db del to remove them)"

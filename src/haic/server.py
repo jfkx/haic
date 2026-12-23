@@ -682,8 +682,12 @@ async def site_tls(server: str, site: str, cert: str) -> str:
 
 @write_tool(DESTRUCTIVE)
 async def site_delete(server: str, site: str) -> str:
-    """Remove a site from nginx and PHP-FPM – it stops being served. Files in
-    /srv/www/<site> and the site user are kept; configs are backed up."""
+    """Remove a site from nginx and PHP-FPM – it stops being served. SFTP
+    access goes first (keys, groups, open sessions). The configuration is
+    checked without the site before anything is reloaded (a failed check
+    restores it; SFTP stays revoked); if a reload fails, the state is kept –
+    fix the service and run site_delete again. Files in /srv/www/<site>, the
+    site user and databases are kept; configs are backed up."""
     return _text(await _helper(server, "haic-web", "site-del", site))
 
 
