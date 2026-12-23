@@ -1981,7 +1981,9 @@ cmd_site_purge() {
 # Access goes first (SFTP keys, groups, open sessions). The site's files are
 # then moved aside and both configurations checked before anything is
 # reloaded – a failed check restores them. A failed reload keeps the state,
-# so running site-del again finishes the removal.
+# so running site-del again finishes the removal: every run checks and
+# reloads the site's PHP-FPM version and nginx, whether or not it moved a
+# file itself – a running service may still hold the old pool or vhost.
 cmd_site_del() {
     [ $# -eq 1 ] || die "usage: haic-web site-del <site>"
     norm_site "$1"
@@ -2000,13 +2002,14 @@ cmd_site_del() {
     [ -z "$user" ] || { sftp_disable "$user"; end_sessions "$user"; }
 
     # 2) stage and check
-    local tmpdir ok=1
+    local tmpdir ok=1 with_php=0
+    [ "$php" = none ] || ! command -v "$(php_fpm "$php")" >/dev/null 2>&1 || with_php=1
     tmpdir=$(mktemp -d)
     if [ -e "$vhost" ]; then backup_file "$vhost"; mv "$vhost" "$tmpdir/vhost"; fi
     if [ -L "$link" ] || [ -e "$link" ]; then rm -f "$link"; touch "$tmpdir/link"; fi
     if [ -n "$pool" ] && [ -e "$pool" ]; then backup_file "$pool"; mv "$pool" "$tmpdir/pool"; fi
     nginx -t -q 2>"$tmpdir/err" || ok=0
-    if [ "$ok" = 1 ] && [ -e "$tmpdir/pool" ]; then
+    if [ "$ok" = 1 ] && [ "$with_php" = 1 ]; then
         "$(php_fpm "$php")" -t 2>>"$tmpdir/err" >/dev/null || ok=0
     fi
     if [ "$ok" = 0 ]; then
@@ -2021,7 +2024,7 @@ cmd_site_del() {
     # 3) apply – both reloads must succeed
     local failed=""
     systemctl reload nginx || failed+="nginx "
-    if [ -e "$tmpdir/pool" ]; then systemctl reload "php$php-fpm" || failed+="php$php-fpm "; fi
+    if [ "$with_php" = 1 ]; then systemctl reload "php$php-fpm" || failed+="php$php-fpm "; fi
     rm -rf "$tmpdir"
     [ -z "$failed" ] || fail "site $site: configuration removed, but reloading ${failed% } failed – check the service, then run site-del again (state kept)"
 
