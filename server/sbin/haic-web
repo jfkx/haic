@@ -941,15 +941,27 @@ any_site_waf() {
     return 1
 }
 
-# No site uses the WAF any more: the rules need not be loaded.
+# No site uses the WAF any more: the rules need not be loaded. If removing
+# the include does not pass nginx -t and a reload, it is put back (and
+# reloaded); returns 1 then.
 waf_prune_global() {
     [ -e "$WAF_HTTP" ] && ! any_site_waf || return 0
     local keep
     keep=$(mktemp)
     cp -p "$WAF_HTTP" "$keep"
     rm -f "$WAF_HTTP"
-    if nginx -t -q 2>/dev/null; then systemctl reload nginx || true; else cp -p "$keep" "$WAF_HTTP"; fi
+    if nginx -t -q 2>/dev/null && systemctl reload nginx; then
+        rm -f "$keep"
+        return 0
+    fi
+    cp -p "$keep" "$WAF_HTTP"
     rm -f "$keep"
+    if nginx -t -q 2>/dev/null && systemctl reload nginx; then
+        echo "haic-web: the WAF rules could not be unloaded (nginx check or reload failed) – they stay loaded" >&2
+    else
+        echo "haic-web: the WAF rules include could not be removed, and reloading it again failed – CHECK nginx NOW" >&2
+    fi
+    return 1
 }
 
 # Shared files of the WAF; the http-level include only while a site uses it.
@@ -969,8 +981,13 @@ waf_write_global() {
     rm -f "$tmp"
 }
 
-# Writes vhost + pool for a site from its state, checks and reloads; restores
-# the previous files if a check fails.
+# Writes vhost + pool (+ WAF rules) for a site from its state, checks and
+# reloads. Every file it may change is saved first; if a check or a reload
+# fails, all of them are restored and the services reloaded with the
+# previous configuration – if even that fails, it says so and keeps the
+# snapshot for the operator. Returns 1 on any failure (callers restore the
+# state file). A site whose state asks for the WAF is never rendered without
+# it: missing ModSecurity is an error, not a silent downgrade.
 apply_site() { # <site>
     local site=$1 user php cert aliases names memory upload workers
     user=$(state_get "$site" user)
@@ -988,38 +1005,52 @@ apply_site() { # <site>
 
     SITE_WAF=$(site_waf "$site")
     if [ "$SITE_WAF" != off ] && ! waf_available; then
-        echo "warning: site $site: WAF $SITE_WAF configured but ModSecurity is not installed – WAF left out" >&2
-        SITE_WAF=off
+        echo "haic-web: site $site: WAF $SITE_WAF configured, but ModSecurity (libnginx-mod-http-modsecurity, modsecurity-crs) is not available – nothing changed; reinstall it, or switch the WAF off (site-waf off)" >&2
+        return 1
     fi
 
     local vhost="$NGINX_AVAILABLE/haic-$site.conf" link="$NGINX_ENABLED/haic-$site.conf"
     local waf_site="$WAF_DIR/site-$site.conf"
     local pool="" old_php
     old_php=$(state_get "$site" php_applied 2>/dev/null || true)
-    [ "$php" = none ] || pool="/etc/php/$php/fpm/pool.d/haic-$site.conf"
+    [ "$php" = none ] || pool="$PHP_ETC/$php/fpm/pool.d/haic-$site.conf"
 
-    local tmpdir
+    # snapshot: <name>.old = previous content, <name>.absent = did not exist
+    local tmpdir f
     tmpdir=$(mktemp -d)
-    [ -e "$vhost" ] && cp -p "$vhost" "$tmpdir/vhost.old"
-    [ -n "$pool" ] && [ -e "$pool" ] && cp -p "$pool" "$tmpdir/pool.old"
-    [ -e "$waf_site" ] && cp -p "$waf_site" "$tmpdir/waf.old"
-    [ -e "$WAF_HTTP" ] && cp -p "$WAF_HTTP" "$tmpdir/wafhttp.old"
+    local -A files=([vhost]="$vhost" [waf]="$waf_site" [wafhttp]="$WAF_HTTP" [wafmain]="$WAF_DIR/main.conf")
+    [ -z "$pool" ] || files[pool]="$pool"
+    for f in "${!files[@]}"; do
+        if [ -e "${files[$f]}" ]; then cp -p "${files[$f]}" "$tmpdir/$f.old"; else : > "$tmpdir/$f.absent"; fi
+    done
+    [ -L "$link" ] || : > "$tmpdir/link.absent"
     backup_file "$vhost"
-    [ -n "$pool" ] && backup_file "$pool"
+    [ -z "$pool" ] || backup_file "$pool"
+
+    restore_files() {
+        for f in "${!files[@]}"; do
+            if [ -e "$tmpdir/$f.absent" ]; then rm -f "${files[$f]}"; else cp -p "$tmpdir/$f.old" "${files[$f]}"; fi
+        done
+        if [ -e "$tmpdir/link.absent" ]; then rm -f "$link"; else ln -sfn "$vhost" "$link"; fi
+    }
+
     if [ "$SITE_WAF" != off ]; then
         waf_write_global
         render_waf_site "$site" "$SITE_WAF" "$(state_get "$site" waf_exclude)" > "$tmpdir/waf.new"
         install -o root -g root -m 644 "$tmpdir/waf.new" "$waf_site"
     fi
-
     render_vhost "$site" "$php" "$cert" "$names" "$upload" "$layout" "$subdomains" > "$tmpdir/vhost.new"
     install -o root -g root -m 644 "$tmpdir/vhost.new" "$vhost"
     ln -sfn "$vhost" "$link"
+    # PHP-FPM is reloaded only when its pool changes (a WAF or TLS change is nginx only)
+    local php_reload=""
     if [ -n "$pool" ]; then
         render_pool "$site" "$user" "$php" "$memory" "$upload" "$workers" "$([ -n "$cert" ] && [ "$cert" != - ] && echo 1 || echo 0)" > "$tmpdir/pool.new"
+        cmp -s "$tmpdir/pool.new" "$tmpdir/pool.old" 2>/dev/null && [ "$old_php" = "$php" ] || php_reload="php$php-fpm"
         install -o root -g root -m 644 "$tmpdir/pool.new" "$pool"
     fi
 
+    # checks
     local ok=1
     nginx -t -q 2>"$tmpdir/nginx.err" || ok=0
     if [ "$ok" = 1 ] && [ -n "$pool" ]; then
@@ -1027,13 +1058,30 @@ apply_site() { # <site>
     fi
     if [ "$ok" = 0 ]; then
         cat "$tmpdir/nginx.err" "$tmpdir/php.err" 2>/dev/null >&2 || true
-        if [ -e "$tmpdir/vhost.old" ]; then cp -p "$tmpdir/vhost.old" "$vhost"; else rm -f "$vhost" "$link"; fi
-        if [ -n "$pool" ]; then
-            if [ -e "$tmpdir/pool.old" ]; then cp -p "$tmpdir/pool.old" "$pool"; else rm -f "$pool"; fi
-        fi
-        if [ -e "$tmpdir/waf.old" ]; then cp -p "$tmpdir/waf.old" "$waf_site"; else rm -f "$waf_site"; fi
-        if [ -e "$tmpdir/wafhttp.old" ]; then cp -p "$tmpdir/wafhttp.old" "$WAF_HTTP"; else rm -f "$WAF_HTTP"; fi
+        restore_files
         rm -rf "$tmpdir"
+        return 1
+    fi
+
+    # reloads – each one checked
+    local failed=""
+    if [ -n "$php_reload" ]; then systemctl reload "$php_reload" || failed+="$php_reload "; fi
+    systemctl reload nginx || failed+="nginx "
+    if [ -n "$failed" ]; then
+        restore_files
+        local recovered=1
+        if [ -n "$php_reload" ]; then systemctl reload "$php_reload" || recovered=0; fi
+        { nginx -t -q && systemctl reload nginx; } || recovered=0
+        if [ "$recovered" = 1 ]; then
+            rm -rf "$tmpdir"
+            echo "haic-web: site $site: reloading ${failed% } failed – the previous configuration is restored and active again" >&2
+        else
+            local keep
+            keep="$BACKUP_DIR/failed-apply-$site-$(date +%Y%m%d-%H%M%S)"
+            install -d -m 700 "$BACKUP_DIR"
+            mv "$tmpdir" "$keep"
+            echo "haic-web: site $site: reloading ${failed% } failed, and so did reloading the restored previous configuration – CHECK nginx/PHP-FPM NOW (snapshot: $keep)" >&2
+        fi
         return 1
     fi
     rm -rf "$tmpdir"
@@ -1041,11 +1089,9 @@ apply_site() { # <site>
 
     # PHP version changed: remove the pool of the previous version.
     if [ -n "$old_php" ] && [ "$old_php" != none ] && [ "$old_php" != "$php" ]; then
-        rm -f "/etc/php/$old_php/fpm/pool.d/haic-$site.conf"
-        systemctl reload "php$old_php-fpm" || true
+        rm -f "$PHP_ETC/$old_php/fpm/pool.d/haic-$site.conf"
+        systemctl reload "php$old_php-fpm" || echo "warning: reloading php$old_php-fpm (old pool of $site removed) failed" >&2
     fi
-    [ -n "$pool" ] && systemctl reload "php$php-fpm"
-    systemctl reload nginx
     sed -i '/^php_applied=/d' "$STATE_DIR/$site.env"
     echo "php_applied=$php" >> "$STATE_DIR/$site.env"
     apply_logrotate "$site" "$user"
@@ -1184,10 +1230,9 @@ cmd_site_waf() {
     require_site "$site"
     [ "$mode" = off ] || waf_available \
         || fail "ModSecurity is not installed – install libnginx-mod-http-modsecurity and modsecurity-crs (package_install) first"
-    if [ "$(site_waf "$site")" = "$mode" ]; then
-        echo "site $site: WAF already $mode"
-        return 0
-    fi
+    # the same mode again is applied again: it shows drift (a vhost rendered
+    # without the WAF) instead of trusting the saved state
+    [ "$(site_waf "$site")" != "$mode" ] || echo "site $site: WAF already $mode – applying it again"
     old=$(mktemp)
     cp -p "$STATE_DIR/$site.env" "$old"
     state_set "$site" waf "$mode"
@@ -1197,7 +1242,7 @@ cmd_site_waf() {
         fail "configuration check failed, WAF of $site unchanged"
     fi
     rm -f "$old"
-    [ "$mode" != off ] || waf_prune_global
+    [ "$mode" != off ] || waf_prune_global || fail "site $site: WAF off, but the shared WAF rules could not be unloaded (see above)"
     case "$mode" in
         off)    echo "site $site: WAF off" ;;
         detect) echo "site $site: WAF detect – nothing is blocked; matches in site-waf-report ($WAF_LOG_DIR/audit.log)" ;;
@@ -1325,8 +1370,8 @@ cmd_site_show() {
     echo "### $NGINX_AVAILABLE/haic-$site.conf"
     cat "$NGINX_AVAILABLE/haic-$site.conf"
     if [ "$php" != none ]; then
-        echo "### /etc/php/$php/fpm/pool.d/haic-$site.conf"
-        cat "/etc/php/$php/fpm/pool.d/haic-$site.conf"
+        echo "### $PHP_ETC/$php/fpm/pool.d/haic-$site.conf"
+        cat "$PHP_ETC/$php/fpm/pool.d/haic-$site.conf"
     fi
     echo "### $SITES_ROOT/$site"
     ls -la "$SITES_ROOT/$site"
@@ -2035,7 +2080,7 @@ cmd_site_del() {
     fi
     rm -f "$STATE_DIR/$site.env" "$WAF_DIR/site-$site.conf"
     rm -rf "${NGINX_USER_CONF:?}/$site" "${CONF_STATE:?}/$site"
-    waf_prune_global
+    waf_prune_global || echo "warning: $site removed, but the shared WAF rules could not be unloaded (see above)" >&2
     echo "site $site removed from nginx/PHP-FPM; SFTP access revoked; files in $SITES_ROOT/$site and user $user kept"
     local dbs
     dbs=$(grep -lx "site=$site" /var/lib/haic/db/*.env 2>/dev/null | xargs -r -n1 basename | sed 's/\.env$//' | tr '\n' ' ' || true)
@@ -2211,6 +2256,9 @@ cmd_sftp_db_tunnel() {
         echo "database tunnel for $site off"
     fi
 }
+
+# Tests load the functions without running an action (the script is sourced).
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
 [ $# -ge 1 ] || die "usage: haic-web setup|conf-sync|conf-check|proxy-set|proxy-list|proxy-del|site-list|site-show|site-add|site-php|site-tls|site-subdomains|site-waf|site-waf-exclude|site-waf-report|site-del|sftp-setup|sftp-key-list|sftp-key-add|sftp-key-del|sftp-db-tunnel ..."
 action=$1
