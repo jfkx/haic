@@ -467,6 +467,21 @@ check_site_user() { # <site> <user>
     done
 }
 
+remove_from_group() { # <member> <group>
+    if getent group "$2" | cut -d: -f4 | tr ',' '\n' | grep -qx "$1"; then
+        gpasswd -d "$1" "$2" >/dev/null
+    fi
+}
+
+# The group of a purged site user: only www-data may still be in it.
+remove_site_group() { # <group>
+    local members
+    remove_from_group www-data "$1"
+    members=$(getent group "$1" | cut -d: -f4)
+    [ -z "$members" ] || fail "group $1 still has members ($members) – not removed"
+    groupdel "$1" || fail "could not remove group $1"
+}
+
 # Ends open SSH/SFTP sessions of a site user (its sshd-session processes) –
 # removing keys and groups alone keeps established sessions alive.
 end_sessions() { # <user>
@@ -1924,6 +1939,11 @@ cmd_site_purge() {
     [ ! -e "$STATE_DIR/$site.env" ] || fail "site $site still exists – remove it first (site-del)"
     local dir="$SITES_ROOT/$site" user
     user=$(site_user "$site")
+    if [ ! -d "$dir" ] && [ ! -L "$dir" ] && ! getent passwd "$user" >/dev/null && getent group "$user" >/dev/null; then
+        remove_site_group "$user"
+        echo "site $site: leftover group $user removed"
+        return 0
+    fi
     [ -d "$dir" ] && [ ! -L "$dir" ] || fail "no leftover directory $dir"
     local dbs
     dbs=$(grep -lx "site=$site" /var/lib/haic/db/*.env 2>/dev/null | xargs -r -n1 basename | sed 's/\.env$//' | tr '\n' ' ' || true)
@@ -1947,8 +1967,11 @@ cmd_site_purge() {
     rm -rf --one-file-system -- "$dir"
     sftp_disable "$user"
     if id "$user" >/dev/null 2>&1; then
+        # www-data is in the site group (web_group) – out first, or the group stays
+        remove_from_group www-data "$user"
         userdel "$user" || echo "warning: could not remove user $user" >&2
     fi
+    ! getent group "$user" >/dev/null || remove_site_group "$user"
     rm -f "$LOGROTATE_DIR/haic-site-$site"
     rm -rf "${NGINX_USER_CONF:?}/$site" "${CONF_STATE:?}/$site"
     echo "site $site purged: $dir and user $user removed; files archived in $archive ($(du -h "$archive" | cut -f1))"
