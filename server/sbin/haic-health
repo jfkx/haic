@@ -145,6 +145,46 @@ backup_level() { # <state file> <now> <running yes|no> – prints level<TAB>deta
     printf '%s\t%s\n' "$lvl" "$detail"
 }
 
+# WAF per site: the configured mode (site state) must be what is rendered –
+# the vhost includes the site's rules, those rules carry the right engine,
+# the shared rules include exists and the module is enabled. A protected
+# site found without its WAF is crit; a site set to off that still has
+# WAF lines is warn.
+WAF_STATE_DIR=/var/lib/haic/web
+WAF_VHOSTS=/etc/nginx/sites-available
+WAF_RULES=/etc/nginx/haic-waf
+WAF_INCLUDE=/etc/nginx/conf.d/haic-waf.conf
+WAF_MODULES=/etc/nginx/modules-enabled
+waf_checks() {
+    local f site mode vhost rules want got blocks problem
+    for f in "$WAF_STATE_DIR"/*.env; do
+        [ -e "$f" ] || continue
+        site=$(basename "$f" .env)
+        mode=$(sed -n 's/^waf=//p' "$f"); mode=${mode:-off}
+        vhost="$WAF_VHOSTS/haic-$site.conf"
+        rules="$WAF_RULES/site-$site.conf"
+        blocks=$(grep -c "modsecurity_rules_file $rules;" "$vhost" 2>/dev/null || true)
+        if [ "$mode" = off ]; then
+            if grep -q 'modsecurity' "$vhost" 2>/dev/null; then
+                out warn "waf:$site" "configured off, but the vhost still switches ModSecurity on (site-waf $site off re-applies)"
+            fi
+            continue
+        fi
+        want=$([ "$mode" = block ] && echo On || echo DetectionOnly)
+        got=$(sed -n 's/^SecRuleEngine //p' "$rules" 2>/dev/null | head -n 1 || true)
+        problem=""
+        [ "${blocks:-0}" -gt 0 ] || problem+="the vhost does not include the site rules; "
+        [ "$got" = "$want" ] || problem+="site rules engine ${got:-missing}, expected $want; "
+        [ -e "$WAF_INCLUDE" ] || problem+="shared rules include missing; "
+        grep -qs ngx_http_modsecurity_module "$WAF_MODULES"/*.conf || problem+="ModSecurity module not enabled; "
+        if [ -n "$problem" ]; then
+            out crit "waf:$site" "configured $mode, but ${problem%; } – site-waf $site $mode re-applies it"
+        else
+            out ok "waf:$site" "$mode ($want, $blocks server blocks)"
+        fi
+    done
+}
+
 run_checks() {
 
 out() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
@@ -279,6 +319,9 @@ for f in /var/lib/haic/web/*.env; do
         out "$([[ $code =~ ^[23] ]] && echo ok || echo warn)" "site:$site" "HTTP $code (no certificate)"
     fi
 done
+
+# ---------------------------------------------------------------- web application firewall
+waf_checks
 
 # ---------------------------------------------------------------- proxy sites
 for f in /var/lib/haic/web/proxy/*.env; do
