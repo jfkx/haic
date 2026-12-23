@@ -94,3 +94,8 @@ def test_rejects(args):
 def test_packages_allowed():
     src = (ROOT / "server" / "sbin" / "haic-pkg").read_text()
     assert "modsecurity-crs" in src.split("ALLOWED_RE=", 1)[1].splitlines()[0]
+
+
+def test_messages_name_the_shared_log():
+    src = WEB.read_text()
+    assert "$WAF_LOG_DIR/$site.log" not in src           # there is no per-site log (ModSecurity ignores it)
