@@ -37,7 +37,16 @@ logrotate() { :; }
 install() {
     local a=()
     while [ $# -gt 0 ]; do case "$1" in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done
+    # FAIL_INSTALL=<substring of the target>: that write fails
+    if [ -n "${FAIL_INSTALL:-}" ] && [[ ${a[-1]} == *"$FAIL_INSTALL"* ]]; then log "install failed ${a[-1]}"; return 1; fi
     command install "${a[@]}"
+}
+cp() {
+    # FAIL_RESTORE=<substring of the target>: copying a saved file back fails
+    if [ -n "${FAIL_RESTORE:-}" ] && [[ ${*: -1} == *"$FAIL_RESTORE"* ]] && [[ ${*: -2:1} == *.old ]]; then
+        log "restore failed ${*: -1}"; return 1
+    fi
+    command cp "$@"
 }
 '''
 
@@ -190,3 +199,65 @@ def test_same_mode_again_repairs_drift(root):
 def test_sourcing_runs_no_action(root):
     res = sh(root, "echo sourced-ok")
     assert res.returncode == 0 and res.stdout.strip() == "sourced-ok"
+
+
+def engine(root, site="a.cz"):
+    f = root / "waf" / f"site-{site}.conf"
+    return next((l.split()[1] for l in f.read_text().splitlines() if l.startswith("SecRuleEngine")), None) \
+        if f.exists() else None
+
+
+def test_failed_rule_write_aborts_before_any_reload(root):
+    add_site(root, "a.cz", waf="detect")
+    assert apply(root, "a.cz").returncode == 0
+    res = sh(root, "cmd_site_waf a.cz block", FAIL_INSTALL="site-a.cz.conf")
+    assert res.returncode == 1 and "writing the new configuration failed" in res.stderr
+    assert "waf=detect" in (root / "state/a.cz.env").read_text()          # saved mode unchanged
+    assert engine(root) == "DetectionOnly"                                  # generated mode unchanged
+    assert "systemctl reload" not in calls(root) and "nginx -t" not in calls(root)
+
+
+def test_failed_restore_is_never_reported_as_active(root):
+    add_site(root, "a.cz", waf="detect")
+    assert apply(root, "a.cz").returncode == 0
+    res = sh(root, "cmd_site_waf a.cz block", FAIL_RELOAD="nginx", FAIL_AT="1", FAIL_RESTORE="site-a.cz.conf")
+    assert res.returncode == 1
+    assert "RESTORING the previous files FAILED" in res.stderr and "active again" not in res.stderr
+    kept = list((root / "backup").glob("failed-apply-a.cz-*"))
+    assert kept and "DetectionOnly" in (kept[0] / "waf.old").read_text()  # the snapshot survives
+    assert "waf=detect" in (root / "state/a.cz.env").read_text()
+    assert calls(root).count("systemctl reload nginx") == 1                 # no reload of a mixed state
+
+
+def test_old_php_version_cleanup_is_part_of_the_transaction(root):
+    (root / "php/8.3/fpm/pool.d").mkdir(parents=True)
+    add_site(root, "a.cz", waf="off", php="8.3")
+    assert apply(root, "a.cz").returncode == 0
+    old_pool = root / "php/8.3/fpm/pool.d/haic-a.cz.conf"
+    new_pool = root / "php/8.4/fpm/pool.d/haic-a.cz.conf"
+    assert old_pool.exists() and "php_applied=8.3" in (root / "state/a.cz.env").read_text()
+    st = (root / "state/a.cz.env").read_text().replace("php=8.3", "php=8.4")
+    (root / "state/a.cz.env").write_text(st)
+    res = apply(root, "a.cz", FAIL_RELOAD="php8.3-fpm", FAIL_AT="1")
+    assert res.returncode == 1 and "reloading php8.3-fpm failed" in res.stderr
+    assert old_pool.exists() and not new_pool.exists()                      # rolled back
+    assert "php_applied=8.3" in (root / "state/a.cz.env").read_text()
+    assert calls(root).count("systemctl reload php8.3-fpm") == 2            # failed, then recovery
+    res = apply(root, "a.cz")                                                # retry succeeds
+    assert res.returncode == 0 and new_pool.exists() and not old_pool.exists()
+    assert "php_applied=8.4" in (root / "state/a.cz.env").read_text()
+
+
+def test_applied_mode_is_recorded_only_after_success(root):
+    add_site(root, "a.cz", waf="detect")
+    assert apply(root, "a.cz").returncode == 0
+    assert "waf_applied=detect" in (root / "state/a.cz.env").read_text()
+    st = (root / "state/a.cz.env").read_text().replace("waf=detect", "waf=block")
+    (root / "state/a.cz.env").write_text(st)
+    assert apply(root, "a.cz", NGINX_T="fail").returncode == 1
+    assert "waf_applied=detect" in (root / "state/a.cz.env").read_text()
+
+
+def test_audit_log_is_not_world_readable():
+    src = WEB.read_text()
+    assert "SecAuditLogFileMode 0640" in src and 'chmod 640 "$WAF_LOG_DIR/audit.log"' in src

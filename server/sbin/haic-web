@@ -894,6 +894,7 @@ SecAuditLogRelevantStatus "^$"
 SecAuditLogParts AHZ
 SecAuditLogType Serial
 SecAuditLogFormat JSON
+SecAuditLogFileMode 0640
 SecAuditLog /var/log/haic-waf/audit.log
 SecArgumentSeparator &
 SecCookieFormat 0
@@ -965,20 +966,26 @@ waf_prune_global() {
 }
 
 # Shared files of the WAF; the http-level include only while a site uses it.
+# Every step is checked: callers run inside a condition, where bash ignores
+# set -e. Returns 1 at the first failure.
 waf_write_global() {
-    install -d -o root -g root -m 755 "$WAF_DIR"
+    install -d -o root -g root -m 755 "$WAF_DIR" || return 1
     # nginx's master (root) opens the log before the workers start
-    install -d -o root -g adm -m 750 "$WAF_LOG_DIR"
-    local tmp
-    tmp=$(mktemp)
-    render_waf_main > "$tmp"
-    cmp -s "$tmp" "$WAF_DIR/main.conf" || install -o root -g root -m 644 "$tmp" "$WAF_DIR/main.conf"
-    printf '%s\n' "# Managed by haic-web – ModSecurity rules, loaded once; sites switch them on (site-waf)." \
-        "modsecurity_rules_file $WAF_DIR/main.conf;" > "$tmp"
-    cmp -s "$tmp" "$WAF_HTTP" || install -o root -g root -m 644 "$tmp" "$WAF_HTTP"
-    render_waf_logrotate > "$tmp"
-    cmp -s "$tmp" "$LOGROTATE_DIR/haic-waf" || install -o root -g root -m 644 "$tmp" "$LOGROTATE_DIR/haic-waf"
+    install -d -o root -g adm -m 750 "$WAF_LOG_DIR" || return 1
+    [ ! -e "$WAF_LOG_DIR/audit.log" ] || chmod 640 "$WAF_LOG_DIR/audit.log" || return 1
+    local tmp rc=0
+    tmp=$(mktemp) || return 1
+    {
+        render_waf_main > "$tmp" &&
+        { cmp -s "$tmp" "$WAF_DIR/main.conf" || install -o root -g root -m 644 "$tmp" "$WAF_DIR/main.conf"; } &&
+        printf '%s\n' "# Managed by haic-web – ModSecurity rules, loaded once; sites switch them on (site-waf)." \
+            "modsecurity_rules_file $WAF_DIR/main.conf;" > "$tmp" &&
+        { cmp -s "$tmp" "$WAF_HTTP" || install -o root -g root -m 644 "$tmp" "$WAF_HTTP"; } &&
+        render_waf_logrotate > "$tmp" &&
+        { cmp -s "$tmp" "$LOGROTATE_DIR/haic-waf" || install -o root -g root -m 644 "$tmp" "$LOGROTATE_DIR/haic-waf"; }
+    } || rc=1
     rm -f "$tmp"
+    return $rc
 }
 
 # Writes vhost + pool (+ WAF rules) for a site from its state, checks and
@@ -1015,39 +1022,100 @@ apply_site() { # <site>
     old_php=$(state_get "$site" php_applied 2>/dev/null || true)
     [ "$php" = none ] || pool="$PHP_ETC/$php/fpm/pool.d/haic-$site.conf"
 
-    # snapshot: <name>.old = previous content, <name>.absent = did not exist
+    # snapshot: <name>.old = previous content, <name>.absent = did not exist.
+    # Every step below is checked explicitly – callers run apply_site inside
+    # a condition, where bash ignores set -e.
     local tmpdir f
-    tmpdir=$(mktemp -d)
+    tmpdir=$(mktemp -d) || return 1
     local -A files=([vhost]="$vhost" [waf]="$waf_site" [wafhttp]="$WAF_HTTP" [wafmain]="$WAF_DIR/main.conf")
     [ -z "$pool" ] || files[pool]="$pool"
+    # a PHP version change removes the old pool – inside this transaction
+    local old_pool=""
+    if [ -n "$old_php" ] && [ "$old_php" != none ] && [ "$old_php" != "$php" ]; then
+        old_pool="$PHP_ETC/$old_php/fpm/pool.d/haic-$site.conf"
+        files[oldpool]="$old_pool"
+    fi
     for f in "${!files[@]}"; do
-        if [ -e "${files[$f]}" ]; then cp -p "${files[$f]}" "$tmpdir/$f.old"; else : > "$tmpdir/$f.absent"; fi
+        if [ -e "${files[$f]}" ]; then
+            cp -p "${files[$f]}" "$tmpdir/$f.old" || { rm -rf "$tmpdir"; echo "haic-web: site $site: cannot save ${files[$f]} – nothing changed" >&2; return 1; }
+        else
+            : > "$tmpdir/$f.absent" || { rm -rf "$tmpdir"; return 1; }
+        fi
     done
     [ -L "$link" ] || : > "$tmpdir/link.absent"
-    backup_file "$vhost"
-    [ -z "$pool" ] || backup_file "$pool"
+    backup_file "$vhost" || true
+    [ -z "$pool" ] || backup_file "$pool" || true
 
+    # restore_files: puts every saved file back; returns 1 if any step fails
     restore_files() {
-        for f in "${!files[@]}"; do
-            if [ -e "$tmpdir/$f.absent" ]; then rm -f "${files[$f]}"; else cp -p "$tmpdir/$f.old" "${files[$f]}"; fi
+        local rc=0 g
+        for g in "${!files[@]}"; do
+            if [ -e "$tmpdir/$g.absent" ]; then
+                rm -f "${files[$g]}" || rc=1
+            else
+                cp -p "$tmpdir/$g.old" "${files[$g]}" || rc=1
+            fi
         done
-        if [ -e "$tmpdir/link.absent" ]; then rm -f "$link"; else ln -sfn "$vhost" "$link"; fi
+        if [ -e "$tmpdir/link.absent" ]; then rm -f "$link" || rc=1; else ln -sfn "$vhost" "$link" || rc=1; fi
+        return $rc
+    }
+    # abort_apply <reason> <reload 0|1>: restore, optionally reload the
+    # previous configuration, report honestly, keep the snapshot unless all
+    # of it worked
+    abort_apply() {
+        local why=$1 reload=$2 restored=1 recovered=1 keep g
+        restore_files || restored=0
+        if [ "$restored" = 1 ] && [ "$reload" = 1 ]; then
+            for g in $reloads; do systemctl reload "$g" || recovered=0; done
+            { nginx -t -q && systemctl reload nginx; } || recovered=0
+        fi
+        if [ "$restored" = 1 ] && [ "$recovered" = 1 ]; then
+            rm -rf "$tmpdir"
+            if [ "$reload" = 1 ]; then
+                echo "haic-web: site $site: $why – the previous configuration is restored and active again" >&2
+            else
+                echo "haic-web: site $site: $why – the previous configuration is restored, nothing was reloaded" >&2
+            fi
+        else
+            keep="$BACKUP_DIR/failed-apply-$site-$(date +%Y%m%d-%H%M%S)"
+            install -d -m 700 "$BACKUP_DIR" 2>/dev/null && mv "$tmpdir" "$keep" 2>/dev/null || keep=$tmpdir
+            if [ "$restored" = 0 ]; then
+                echo "haic-web: site $site: $why, and RESTORING the previous files FAILED – the files on disk may be a mix; CHECK NOW (snapshot: $keep)" >&2
+            else
+                echo "haic-web: site $site: $why, and reloading the restored previous configuration failed – CHECK nginx/PHP-FPM NOW (snapshot: $keep)" >&2
+            fi
+        fi
     }
 
+    # write the new files – any failure aborts before a check or reload
+    local wrote=1 reloads=""
     if [ "$SITE_WAF" != off ]; then
-        waf_write_global
-        render_waf_site "$site" "$SITE_WAF" "$(state_get "$site" waf_exclude)" > "$tmpdir/waf.new"
-        install -o root -g root -m 644 "$tmpdir/waf.new" "$waf_site"
+        waf_write_global || wrote=0
+        if [ "$wrote" = 1 ]; then
+            render_waf_site "$site" "$SITE_WAF" "$(state_get "$site" waf_exclude)" > "$tmpdir/waf.new" \
+                && install -o root -g root -m 644 "$tmpdir/waf.new" "$waf_site" || wrote=0
+        fi
     fi
-    render_vhost "$site" "$php" "$cert" "$names" "$upload" "$layout" "$subdomains" > "$tmpdir/vhost.new"
-    install -o root -g root -m 644 "$tmpdir/vhost.new" "$vhost"
-    ln -sfn "$vhost" "$link"
+    if [ "$wrote" = 1 ]; then
+        render_vhost "$site" "$php" "$cert" "$names" "$upload" "$layout" "$subdomains" > "$tmpdir/vhost.new" \
+            && install -o root -g root -m 644 "$tmpdir/vhost.new" "$vhost" \
+            && ln -sfn "$vhost" "$link" || wrote=0
+    fi
     # PHP-FPM is reloaded only when its pool changes (a WAF or TLS change is nginx only)
-    local php_reload=""
-    if [ -n "$pool" ]; then
-        render_pool "$site" "$user" "$php" "$memory" "$upload" "$workers" "$([ -n "$cert" ] && [ "$cert" != - ] && echo 1 || echo 0)" > "$tmpdir/pool.new"
-        cmp -s "$tmpdir/pool.new" "$tmpdir/pool.old" 2>/dev/null && [ "$old_php" = "$php" ] || php_reload="php$php-fpm"
-        install -o root -g root -m 644 "$tmpdir/pool.new" "$pool"
+    if [ "$wrote" = 1 ] && [ -n "$pool" ]; then
+        if render_pool "$site" "$user" "$php" "$memory" "$upload" "$workers" "$([ -n "$cert" ] && [ "$cert" != - ] && echo 1 || echo 0)" > "$tmpdir/pool.new"; then
+            cmp -s "$tmpdir/pool.new" "$tmpdir/pool.old" 2>/dev/null && [ "$old_php" = "$php" ] || reloads="php$php-fpm"
+            install -o root -g root -m 644 "$tmpdir/pool.new" "$pool" || wrote=0
+        else
+            wrote=0
+        fi
+    fi
+    if [ "$wrote" = 1 ] && [ -n "$old_pool" ]; then
+        rm -f "$old_pool" && reloads+=" php$old_php-fpm" || wrote=0
+    fi
+    if [ "$wrote" = 0 ]; then
+        abort_apply "writing the new configuration failed" 0
+        return 1
     fi
 
     # checks
@@ -1058,43 +1126,26 @@ apply_site() { # <site>
     fi
     if [ "$ok" = 0 ]; then
         cat "$tmpdir/nginx.err" "$tmpdir/php.err" 2>/dev/null >&2 || true
-        restore_files
-        rm -rf "$tmpdir"
+        abort_apply "the configuration check failed" 0
         return 1
     fi
 
-    # reloads – each one checked
-    local failed=""
-    if [ -n "$php_reload" ]; then systemctl reload "$php_reload" || failed+="$php_reload "; fi
+    # reloads – each one checked; the old PHP version's reload belongs to it
+    local failed="" g
+    for g in $reloads; do systemctl reload "$g" || failed+="$g "; done
     systemctl reload nginx || failed+="nginx "
     if [ -n "$failed" ]; then
-        restore_files
-        local recovered=1
-        if [ -n "$php_reload" ]; then systemctl reload "$php_reload" || recovered=0; fi
-        { nginx -t -q && systemctl reload nginx; } || recovered=0
-        if [ "$recovered" = 1 ]; then
-            rm -rf "$tmpdir"
-            echo "haic-web: site $site: reloading ${failed% } failed – the previous configuration is restored and active again" >&2
-        else
-            local keep
-            keep="$BACKUP_DIR/failed-apply-$site-$(date +%Y%m%d-%H%M%S)"
-            install -d -m 700 "$BACKUP_DIR"
-            mv "$tmpdir" "$keep"
-            echo "haic-web: site $site: reloading ${failed% } failed, and so did reloading the restored previous configuration – CHECK nginx/PHP-FPM NOW (snapshot: $keep)" >&2
-        fi
+        abort_apply "reloading ${failed% } failed" 1
         return 1
     fi
     rm -rf "$tmpdir"
-    [ "$SITE_WAF" != off ] || rm -f "$waf_site"
+    [ "$SITE_WAF" != off ] || rm -f "$waf_site" || true
 
-    # PHP version changed: remove the pool of the previous version.
-    if [ -n "$old_php" ] && [ "$old_php" != none ] && [ "$old_php" != "$php" ]; then
-        rm -f "$PHP_ETC/$old_php/fpm/pool.d/haic-$site.conf"
-        systemctl reload "php$old_php-fpm" || echo "warning: reloading php$old_php-fpm (old pool of $site removed) failed" >&2
-    fi
-    sed -i '/^php_applied=/d' "$STATE_DIR/$site.env"
-    echo "php_applied=$php" >> "$STATE_DIR/$site.env"
-    apply_logrotate "$site" "$user"
+    # recorded only after everything succeeded
+    sed -i '/^php_applied=/d;/^waf_applied=/d' "$STATE_DIR/$site.env" \
+        && printf 'php_applied=%s\nwaf_applied=%s\n' "$php" "$SITE_WAF" >> "$STATE_DIR/$site.env" \
+        || { echo "haic-web: site $site: applied, but recording it in the state failed" >&2; return 1; }
+    apply_logrotate "$site" "$user" || true
     return 0
 }
 
@@ -1349,12 +1400,13 @@ cmd_site_list() {
     for f in "$STATE_DIR"/*.env; do
         [ -e "$f" ] || continue
         site=$(basename "$f" .env)
-        printf '%s php=%s memory=%sM upload=%sM workers=%s layout=%s subdomains=%s waf=%s cert=%s aliases=%s\n' "$site" \
+        printf '%s php=%s memory=%sM upload=%sM workers=%s layout=%s subdomains=%s waf=%s waf_applied=%s cert=%s aliases=%s\n' "$site" \
             "$(state_get "$site" php)" \
             "$(v=$(state_get "$site" php_memory); echo "${v:-$DEFAULT_MEMORY}")" \
             "$(v=$(state_get "$site" php_upload); echo "${v:-$DEFAULT_UPLOAD}")" \
             "$(v=$(state_get "$site" php_workers); echo "${v:-$DEFAULT_WORKERS}")" \
             "$(site_layout "$site")" "$(site_subdomains "$site")" "$(site_waf "$site")" \
+            "$(v=$(state_get "$site" waf_applied); echo "${v:-unknown}")" \
             "$(state_get "$site" cert)" "$(state_get "$site" aliases)"
     done
 }
