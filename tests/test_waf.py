@@ -125,5 +125,41 @@ def test_access_log_keeps_no_query_strings_or_full_referrers():
     assert '"$request"' not in line and "$http_referer" not in line and "$uri" not in line
     maps = src.split("LOG_MAPS='", 1)[1].split("'", 1)[0]
     assert "map $request_uri $haic_path" in maps and "[^?]*" in maps       # original path, query cut off
-    assert "map $http_referer $haic_referer" in maps and "https?://[^/?#]+" in maps
+    assert "map $http_referer $haic_referer" in maps
     assert 'printf \'%s\\n\' "$LOG_MAPS" "$LOG_FORMAT_LINE"' in src
+
+
+def referrer_map():
+    """The referrer map's regexes in order, evaluated like nginx (first match wins)."""
+    import re
+    src = WEB.read_text()
+    line = next(l for l in src.split("LOG_MAPS='", 1)[1].split("'", 1)[0].splitlines() if "$haic_referer" in l)
+    rules = re.findall(r'"~([^"]+)" (\S+);', line)
+    assert rules and "default -;" in line
+
+    def value(referer: str) -> str:
+        for rx, val in rules:
+            m = re.search(rx.replace("(?<", "(?P<"), referer)
+            if m:
+                return "-" if val == "-" else m.group("haic_r")
+        return "-"
+    return value
+
+
+@pytest.mark.parametrize("referer, logged", [
+    ("https://ref.example/page?q=secret", "https://ref.example"),
+    ("http://ref.example:8443/x?y=1", "http://ref.example:8443"),
+    ("https://ref.example", "https://ref.example"),
+    ("https://ref.example?x=secret", "https://ref.example"),
+    ("https://ref.example#frag", "https://ref.example"),
+    ("http://203.0.113.5/a", "http://203.0.113.5"),
+    ("https://user:pass@evil.example/p", "-"),           # user information: dropped entirely
+    ("https://user@ref.example/", "-"),
+    ("https://ref.example:8443@evil.example/", "-"),
+    ("https://[2001:db8::1]/a", "-"),                     # unrecognized authority
+    ("javascript:alert(1)", "-"),
+    ("android-app://com.example", "-"),
+    ("", "-"),
+])
+def test_referrer_keeps_only_a_plain_origin(referer, logged):
+    assert referrer_map()(referer) == logged

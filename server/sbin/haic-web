@@ -415,9 +415,12 @@ DEFAULT_WORKERS=10
 # Access logs keep the requested path without its query string and only the
 # origin of the referrer – URLs can carry tokens. $request_uri is the
 # original target ($uri would be /index.php after try_files, and the
-# scanner jails need the path the client asked for).
-LOG_MAPS='map $request_uri $haic_path { ~^(?<haic_p>[^?]*) $haic_p; default -; }
-map $http_referer $haic_referer { ~^(?<haic_r>https?://[^/?#]+) $haic_r; default -; }'
+# scanner jails need the path the client asked for). The referrer keeps
+# scheme, host and port only; one with user information (user:pass@) or
+# any other form of authority is dropped ("-"). nginx tries the regexes in
+# order – the user-information one comes first.
+LOG_MAPS='map $request_uri $haic_path { "~^(?<haic_p>[^?]*)" $haic_p; default -; }
+map $http_referer $haic_referer { "~^https?://[^/?#]*@" -; "~^(?<haic_r>https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?)(?:[/?#]|$)" $haic_r; default -; }'
 LOG_FORMAT_LINE='log_format haic '"'"'$remote_addr - $remote_user [$time_local] "$request_method $haic_path $server_protocol" $status $body_bytes_sent "$haic_referer" "$http_user_agent" "$host"'"'"';'
 
 # <name> <value> – sets REPLY or dies
