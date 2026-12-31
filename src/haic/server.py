@@ -231,9 +231,12 @@ def write_tool(annotations: ToolAnnotations):
 @write_tool(WRITE)
 async def firewall_allow(server: str, service: str, source: str | None = None) -> str:
     """Allow incoming traffic in ufw for a service: http (80/tcp),
-    https (443/tcp), dns (53/tcp+udp). Optionally only from a source
+    https (443/tcp), dns (53/tcp+udp, on a dns-secondary also its extra
+    port from dns_secondary_setup). Optionally only from a source
     address/prefix (e.g. the secondary DNS IP). Never changes SSH or the
-    default policy."""
+    default policy and never enables ufw (the admin does, after allowing
+    SSH). Install ufw with package_install if firewall_rules says it is
+    missing."""
     args = ["allow", service] + (["from", source] if source else [])
     return _text(await _helper(server, "haic-firewall", *args))
 

@@ -5,7 +5,8 @@
 #        haic-firewall allow  <service> [from <address/prefix>]
 #        haic-firewall remove <service> [from <address/prefix>]
 #
-# Services: http (80/tcp), https (443/tcp), dns (53/tcp + 53/udp),
+# Services: http (80/tcp), https (443/tcp), dns (53/tcp + 53/udp, plus the
+#           extra port of a dns-secondary set up with --port, e.g. 1053),
 #           metrics (9100/tcp, node-exporter – only with "from <address>":
 #           the monitoring collector, never the whole internet)
 #
@@ -20,6 +21,16 @@ fail() { echo "haic-firewall: $*" >&2; exit 1; }
 
 # Server-side audit trail: every write action goes to the journal (tag haic).
 audit() { [ "${dry_run:-0}" = 1 ] || logger -t haic -- "$* (by ${SUDO_USER:-$(id -un)})" 2>/dev/null || true; }
+
+# A dns-secondary may listen on an extra port (haic-dns secondary-setup
+# --port, e.g. 1053 when a router forwards 53 there). It is read from the
+# options file haic-dns rendered, so `allow dns` opens what bind listens on.
+BIND_OPTIONS=/etc/bind/named.conf.options
+extra_dns_port() {
+    [ -f "$BIND_OPTIONS" ] || return 0
+    awk 'NR == 1 && !/Managed by haic-dns \(secondary-setup\)/ { exit }
+         /^    listen-on port [0-9]+ \{ any; \};$/ && $3 != 53 && $3 >= 1 && $3 <= 65535 { print $3; exit }' "$BIND_OPTIONS"
+}
 
 usage="usage: haic-firewall status | allow|remove <http|https|dns|metrics> [from <addr/prefix>]"
 [ $# -ge 1 ] || die "$usage"
@@ -49,7 +60,10 @@ fi
 case "$service" in
     http)  rules=(80/tcp) ;;
     https) rules=(443/tcp) ;;
-    dns)   rules=(53/tcp 53/udp) ;;
+    dns)   rules=(53/tcp 53/udp)
+           p=$(extra_dns_port)
+           [ -z "$p" ] || rules+=("$p/tcp" "$p/udp")
+           ;;
     metrics)
         rules=(9100/tcp)
         [ "$src" != any ] || die "metrics only from a given address (the collector): allow metrics from <address>"
