@@ -191,7 +191,12 @@ otherwise go unread in /var/mail/root.
   or when reload did not help. The config test runs first and stops it.
   Other services (ssh, postfix, docker, …) are not haic's.
 - Firewall only via `firewall_allow` / `firewall_remove` (http, https, dns).
-  Open a port only after the service is configured.
+  Open a port only after the service is configured. A new server may have
+  no ufw (health: `firewall` warn): `package_install ufw`, add the rules
+  it needs, then ask the user to allow SSH and enable ufw themselves
+  (`ufw allow <ssh port>/tcp`, `ufw enable`) – haic never touches SSH or
+  ufw's on/off state. On a dns-secondary, `firewall_allow dns` also opens
+  the extra port from `dns_secondary_setup`; re-run it if that port changes.
 - Irreversible or risky actions (deleting data, restarting production
   services, firewall changes, DNS changes affecting traffic) only after the
   user confirms.

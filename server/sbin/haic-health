@@ -155,6 +155,17 @@ WAF_VHOSTS=/etc/nginx/sites-available
 WAF_RULES=/etc/nginx/haic-waf
 WAF_INCLUDE=/etc/nginx/conf.d/haic-waf.conf
 WAF_MODULES=/etc/nginx/modules-enabled
+# ufw must be active: haic-firewall only adds rules, enabling it is the admin's
+firewall_check() {
+    if ! command -v ufw >/dev/null; then
+        out warn firewall "no firewall (ufw not installed)"
+    elif ufw status 2>/dev/null | grep -q '^Status: active'; then
+        out ok firewall "ufw active"
+    else
+        out warn firewall "ufw installed but not active – nothing is filtered"
+    fi
+}
+
 waf_checks() {
     local f site mode vhost rules want got blocks problem
     for f in "$WAF_STATE_DIR"/*.env; do
@@ -465,6 +476,9 @@ if [ -s /etc/haic/monitoring.conf ]; then
         fi
     fi
 fi
+
+# ---------------------------------------------------------------- firewall
+firewall_check
 
 # ---------------------------------------------------------------- fail2ban
 if command -v fail2ban-client >/dev/null && active fail2ban; then
