@@ -10,6 +10,8 @@ the server, not from the download source.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import fcntl
 import io
 import os
 import tarfile
@@ -20,6 +22,10 @@ from . import config
 
 BRANCH = "helpers-release"
 DEFAULT_URL = "https://github.com/jfkx/haic.git"
+
+
+# How long a fetch waits for another one using the same cache.
+LOCK_TIMEOUT = 180
 
 
 class ReleaseError(RuntimeError):
@@ -80,20 +86,45 @@ async def _git(*args: str, git_dir: Path) -> bytes:
     return out
 
 
+@contextlib.asynccontextmanager
+async def _cache_lock(git_dir: Path):
+    """Exclusive lock on the cache: concurrent fetches (parallel tool calls,
+    or several controller sessions) into one shallow repository fail with
+    "shallow file has changed since we read it". Polls instead of blocking
+    in a thread, so a cancelled call never leaves the lock held."""
+    git_dir.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(git_dir.with_name(git_dir.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if loop.time() >= deadline:
+                    raise ReleaseError(f"release cache busy for {LOCK_TIMEOUT} s ({git_dir})") from None
+                await asyncio.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)          # also releases the lock
+
+
 async def fetch(url: str | None = None, git_dir: Path | None = None) -> Release:
     """Fetch the current state of the helpers-release branch."""
     url = url or release_url()
     git_dir = git_dir or cache_dir()
-    if not (git_dir / "HEAD").exists():
-        git_dir.mkdir(parents=True, exist_ok=True)
-        await _git("init", "--quiet", "--bare", git_dir=git_dir)
-    ref = f"refs/heads/{BRANCH}"
-    await _git("fetch", "--quiet", "--depth=1", "--no-tags", url, f"+{ref}:{ref}", git_dir=git_dir)
-    manifest, bundle, sig = await asyncio.gather(
-        _git("show", f"{ref}:MANIFEST", git_dir=git_dir),
-        _git("show", f"{ref}:bundle.tar", git_dir=git_dir),
-        _git("show", f"{ref}:bundle.tar.sig", git_dir=git_dir),
-    )
+    async with _cache_lock(git_dir):
+        if not (git_dir / "HEAD").exists():
+            git_dir.mkdir(parents=True, exist_ok=True)
+            await _git("init", "--quiet", "--bare", git_dir=git_dir)
+        ref = f"refs/heads/{BRANCH}"
+        await _git("fetch", "--quiet", "--depth=1", "--no-tags", url, f"+{ref}:{ref}", git_dir=git_dir)
+        manifest, bundle, sig = await asyncio.gather(
+            _git("show", f"{ref}:MANIFEST", git_dir=git_dir),
+            _git("show", f"{ref}:bundle.tar", git_dir=git_dir),
+            _git("show", f"{ref}:bundle.tar.sig", git_dir=git_dir),
+        )
     return Release(
         manifest=parse_manifest(manifest.decode()),
         bundle=bundle,
