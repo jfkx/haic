@@ -962,7 +962,7 @@ EOF
         type secondary;
         file "$VIEWCACHE/$view/$CATALOG.db";
         primaries { $primary key haic-xfr; };
-        allow-query { localhost; };
+        allow-query { localhost; $primary; };   // the primary compares serials (secondary-status)
     };
 EOF
         if [ "$view" = internal ]; then
@@ -1203,22 +1203,32 @@ cmd_secondary_status() {
     local list
     list=$(secondary_list)
     [ -n "$list" ] || { echo "no secondaries configured"; return 0; }
-    local zones f z a here there state
+    local zones f z a here there state down
     zones="$CATALOG"
     for f in "$CONFDIR"/zones.d/*.conf; do
         [ -e "$f" ] && zones+=" $(basename "$f" .conf)"
     done
     printf '%-18s %-30s %-12s %-12s %s\n' secondary zone primary secondary state
     for a in $list; do
+        down=0
         for z in $zones; do
-            here=$(dig +short +norec +time=2 +tries=1 @127.0.0.1 "$z" SOA | awk '{ print $3 }')
-            there=$(dig +short +norec +time=3 +tries=1 @"$a" "$z" SOA 2>/dev/null | awk '{ print $3 }')
-            if [ -z "$there" ]; then
-                state=missing
-            elif [ "$there" = "$here" ]; then
-                state=ok
+            here=$(dig +short +norec +time=2 +tries=1 @127.0.0.1 "$z" SOA 2>/dev/null | awk '{ print $3 }') || here=
+            # a secondary that does not answer must not abort the listing
+            # (dig exits 9) – it is reported, its remaining zones are skipped
+            there=
+            if [ "$down" = 1 ]; then
+                state=unreachable
+            elif there=$(dig +short +norec +time=3 +tries=1 @"$a" "$z" SOA 2>/dev/null); then
+                there=$(awk 'NR == 1 { print $3 }' <<<"$there")
+                if [ -z "$there" ]; then
+                    state=missing
+                elif [ "$there" = "$here" ]; then
+                    state=ok
+                else
+                    state=behind
+                fi
             else
-                state=behind
+                there= state=unreachable down=1
             fi
             printf '%-18s %-30s %-12s %-12s %s\n' "$a" "$z" "${here:--}" "${there:--}" "$state"
         done
