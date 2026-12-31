@@ -362,11 +362,15 @@ if [ -f /etc/bind/haic/secondary.conf ]; then
     done
 elif [ -x /usr/local/sbin/haic-dns ] && [ -d /etc/bind/haic/zones.d ]; then
     if [ -s /etc/bind/haic/secondaries ]; then
+        sec_rc=0
+        sec_out=$(/usr/local/sbin/haic-dns secondary-status 2>/dev/null) || sec_rc=$?
         while read -r sec zone _ _ state; do
-            [ "$sec" != secondary ] || continue
+            [ -n "$sec" ] && [ "$sec" != secondary ] || continue
             [ "$zone" != catalog.haic ] || zone=catalog
             out "$([ "$state" = ok ] && echo ok || echo warn)" "secondary:$sec:$zone" "$state"
-        done < <(/usr/local/sbin/haic-dns secondary-status 2>/dev/null || true)
+        done <<<"$sec_out"
+        # a failed listing must not hide the secondaries
+        [ "$sec_rc" = 0 ] || out warn "secondaries" "secondary-status failed (exit $sec_rc)"
     fi
     for f in /etc/bind/haic/zones.d/*.conf; do
         [ -e "$f" ] || continue

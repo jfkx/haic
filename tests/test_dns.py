@@ -243,6 +243,8 @@ def test_secondary_setup_views():
     for v in (internal, external):
         assert "default-primaries { 192.0.2.53 key haic-xfr; }" in v
         assert 'zone "catalog.haic"' in v
+        # the primary may query the catalog SOA (secondary-status), nobody else
+        assert "allow-query { localhost; 192.0.2.53; };" in v
     assert "named.conf.default-zones" not in views              # gone in Debian 13
 
 
