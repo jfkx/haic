@@ -43,7 +43,7 @@ services:
     container_name: rest-server
     restart: unless-stopped
     environment:
-      # private repos: user "owl" may only use /owl/...; quota for all repos
+      # private repos: user "web1" may only use /web1/...; quota for all repos
       OPTIONS: "--append-only --private-repos --max-size 1099511627776"
     volumes:
       - /backup/restic:/data
@@ -95,18 +95,18 @@ after every prune. Find the owner rest-server uses, and pass it to every
 `docker run` below as `--user`:
 
 ```sh
-stat -c '%u:%g' /backup/restic/owl      # e.g. 1000:1000 – the REST_UID:REST_GID below
+stat -c '%u:%g' /backup/restic/web1      # e.g. 1000:1000 – the REST_UID:REST_GID below
 ```
 
 ```sh
 # RESTIC_PASSWORD of the haic server (from its /etc/haic/backup.conf),
 # readable by that user only:
 install -d -m 700 -o REST_UID -g REST_GID /etc/restic
-install -m 400 -o REST_UID -g REST_GID /dev/null /etc/restic/owl.pass && $EDITOR /etc/restic/owl.pass
+install -m 400 -o REST_UID -g REST_GID /dev/null /etc/restic/web1.pass && $EDITOR /etc/restic/web1.pass
 
 # try it by hand
-docker run --rm --user REST_UID:REST_GID -v /backup/restic:/data -v /etc/restic/owl.pass:/pass:ro \
-  -e RESTIC_REPOSITORY=/data/owl/haic -e RESTIC_PASSWORD_FILE=/pass \
+docker run --rm --user REST_UID:REST_GID -v /backup/restic:/data -v /etc/restic/web1.pass:/pass:ro \
+  -e RESTIC_REPOSITORY=/data/web1/haic -e RESTIC_PASSWORD_FILE=/pass \
   restic/restic:0.18.0 --no-cache snapshots
 ```
 
@@ -115,18 +115,18 @@ repository is locked while they run, so keep them away from the backup time
 of the haic servers (03:45 by default):
 
 ```ini
-# /etc/systemd/system/restic-owl-prune.service
+# /etc/systemd/system/restic-web1-prune.service
 [Unit]
-Description=restic retention of the owl repository
+Description=restic retention of the web1 repository
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/docker run --rm --user REST_UID:REST_GID -v /backup/restic:/data -v /etc/restic/owl.pass:/pass:ro \
-  -e RESTIC_REPOSITORY=/data/owl/haic -e RESTIC_PASSWORD_FILE=/pass \
+ExecStart=/usr/bin/docker run --rm --user REST_UID:REST_GID -v /backup/restic:/data -v /etc/restic/web1.pass:/pass:ro \
+  -e RESTIC_REPOSITORY=/data/web1/haic -e RESTIC_PASSWORD_FILE=/pass \
   restic/restic:0.18.0 --no-cache forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
 ```
 
 ```ini
-# /etc/systemd/system/restic-owl-prune.timer
+# /etc/systemd/system/restic-web1-prune.timer
 [Timer]
 OnCalendar=*-*-* 12:00
 [Install]
@@ -134,18 +134,18 @@ WantedBy=timers.target
 ```
 
 ```ini
-# /etc/systemd/system/restic-owl-check.service   (5%% = 5 % of the data, systemd escaping)
+# /etc/systemd/system/restic-web1-check.service   (5%% = 5 % of the data, systemd escaping)
 [Unit]
-Description=restic check of the owl repository
+Description=restic check of the web1 repository
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/docker run --rm --user REST_UID:REST_GID -v /backup/restic:/data -v /etc/restic/owl.pass:/pass:ro \
-  -e RESTIC_REPOSITORY=/data/owl/haic -e RESTIC_PASSWORD_FILE=/pass \
+ExecStart=/usr/bin/docker run --rm --user REST_UID:REST_GID -v /backup/restic:/data -v /etc/restic/web1.pass:/pass:ro \
+  -e RESTIC_REPOSITORY=/data/web1/haic -e RESTIC_PASSWORD_FILE=/pass \
   restic/restic:0.18.0 --no-cache check --read-data-subset=5%%
 ```
 
 ```ini
-# /etc/systemd/system/restic-owl-check.timer
+# /etc/systemd/system/restic-web1-check.timer
 [Timer]
 OnCalendar=Sun *-*-* 13:00
 [Install]
@@ -154,14 +154,14 @@ WantedBy=timers.target
 
 ```sh
 systemctl daemon-reload
-systemctl enable --now restic-owl-prune.timer restic-owl-check.timer
-systemctl start restic-owl-prune.service && journalctl -u restic-owl-prune.service -n 20
-find /backup/restic/owl ! -user REST_UID     # must print nothing
+systemctl enable --now restic-web1-prune.timer restic-web1-check.timer
+systemctl start restic-web1-prune.service && journalctl -u restic-web1-prune.service -n 20
+find /backup/restic/web1 ! -user REST_UID     # must print nothing
 ```
 
 **Already hit by root-owned files** (backups fail with a 500 on an
 `index/…`, `locks/…` or `snapshots/…` file): add `--user` to the units as
-above, then `chown -R REST_UID:REST_GID /backup/restic/owl` once. haic-health
+above, then `chown -R REST_UID:REST_GID /backup/restic/web1` once. haic-health
 on the haic server reports a failed backup run right away (warn).
 
 For a second haic server, repeat with its user and password file. The

@@ -325,13 +325,13 @@ def test_sftp_rejects(args):
 
 def test_proxy_https_allowlist():
     out = ok("haic-web", "proxy-set", "Backup.Example.CZ", "127.0.0.1:8000", "--cert", "example.cz",
-             "--allow", "194.182.78.139", "--allow", "2001:DB8::/32", "--max-body", "0", "--timeout", "600")
+             "--allow", "198.51.100.20", "--allow", "2001:DB8::/32", "--max-body", "0", "--timeout", "600")
     assert out.count("server_name backup.example.cz;") == 2 and "return 301 https://" in out
     https = out.split("listen 443", 1)[1]
     assert "proxy_pass http://127.0.0.1:8000;" in https and "client_max_body_size 0;" in https
     assert "proxy_read_timeout 600s;" in https and "proxy_request_buffering off;" in https
     allows = [l.strip() for l in https.splitlines() if l.strip().startswith(("allow", "deny"))]
-    assert allows == ["allow 127.0.0.1;", "allow ::1;", "allow 194.182.78.139;", "allow 2001:db8::/32;", "deny all;"]
+    assert allows == ["allow 127.0.0.1;", "allow ::1;", "allow 198.51.100.20;", "allow 2001:db8::/32;", "deny all;"]
     assert 'Strict-Transport-Security "max-age=15552000"' in https
 
 

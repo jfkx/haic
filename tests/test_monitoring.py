@@ -42,10 +42,10 @@ def test_collector_setup_dry_run():
     ("setup", "--retention", "0"),
     ("setup", "--retention", "90d"),
     ("setup", "--listen", "0.0.0.0:3000"),
-    ("target-add", "owl"),
+    ("target-add", "web1"),
     ("target-add", "Owl", "192.0.2.1"),
-    ("target-add", "owl", "owl.example.net"),
-    ("target-add", "owl", "300.1.1.1"),
+    ("target-add", "web1", "web1.example.net"),
+    ("target-add", "web1", "300.1.1.1"),
     ("target-del",),
     ("target-del", "../x"),
     ("target-list", "x"),
@@ -83,8 +83,8 @@ def test_firewall_metrics_only_from_one_address(args):
 
 
 INV = """servers:
-  owl: {host: owl.example.net, address: 192.0.2.10, roles: [web, monitoring-agent]}
-  cat: {host: cat.example.net, address: 198.51.100.7, roles: [monitoring, monitoring-agent]}
+  web1: {host: web1.example.net, address: 192.0.2.10, roles: [web, monitoring-agent]}
+  srv2: {host: srv2.example.net, address: 198.51.100.7, roles: [monitoring, monitoring-agent]}
 """
 
 
@@ -115,13 +115,13 @@ def fake(monkeypatch, tmp_path):
 
 def test_monitoring_link_remote_agent(fake):
     server, calls, sealed, tmp = fake
-    out = asyncio.run(server.monitoring_link(agent="owl", collector="cat"))
+    out = asyncio.run(server.monitoring_link(agent="web1", collector="srv2"))
     assert [c[:3] for c in calls] == [
-        ("owl", "haic-agent", ("setup",)),
-        ("owl", "haic-firewall", ("allow", "metrics", "from", "198.51.100.7")),
-        ("cat", "haic-secret", ("pubkey",)),
-        ("owl", "haic-agent", ("export", "age1" + "q" * 58)),
-        ("cat", "haic-monitor", ("target-add", "owl", "192.0.2.10")),
+        ("web1", "haic-agent", ("setup",)),
+        ("web1", "haic-firewall", ("allow", "metrics", "from", "198.51.100.7")),
+        ("srv2", "haic-secret", ("pubkey",)),
+        ("web1", "haic-agent", ("export", "age1" + "q" * 58)),
+        ("srv2", "haic-monitor", ("target-add", "web1", "192.0.2.10")),
     ]
     assert calls[-1][3] == sealed.encode() and "AGENTCREDS" not in out
     assert "AGENTCREDS" not in (tmp / "audit.jsonl").read_text()
@@ -129,14 +129,14 @@ def test_monitoring_link_remote_agent(fake):
 
 def test_monitoring_link_collector_itself(fake):
     server, calls, _, _ = fake
-    asyncio.run(server.monitoring_link(agent="cat", collector="cat"))
+    asyncio.run(server.monitoring_link(agent="srv2", collector="srv2"))
     assert not any(c[1] == "haic-firewall" for c in calls)
-    assert calls[-1][2] == ("target-add", "cat", "127.0.0.1")
+    assert calls[-1][2] == ("target-add", "srv2", "127.0.0.1")
 
 
 def test_monitoring_link_collector_ip_override(fake):
     server, calls, _, _ = fake
-    asyncio.run(server.monitoring_link(agent="owl", collector="cat", collector_ip="203.0.113.5"))
+    asyncio.run(server.monitoring_link(agent="web1", collector="srv2", collector_ip="203.0.113.5"))
     assert calls[1][2] == ("allow", "metrics", "from", "203.0.113.5")
 
 
@@ -191,11 +191,11 @@ def test_agent_logs_rejects(args):
 
 def test_logs_link_hands_over_only_ciphertext(fake):
     server, calls, sealed, tmp = fake
-    asyncio.run(server.logs_link(agent="owl", collector="cat"))
+    asyncio.run(server.logs_link(agent="web1", collector="srv2"))
     assert [c[:3] for c in calls] == [
-        ("owl", "haic-secret", ("pubkey",)),
-        ("cat", "haic-monitor", ("logs-export", "age1" + "q" * 58)),
-        ("owl", "haic-agent", ("logs-setup",)),
+        ("web1", "haic-secret", ("pubkey",)),
+        ("srv2", "haic-monitor", ("logs-export", "age1" + "q" * 58)),
+        ("web1", "haic-agent", ("logs-setup",)),
     ]
     assert "AGENTCREDS" not in (tmp / "audit.jsonl").read_text()
 
@@ -240,9 +240,9 @@ def test_server_reboot_waits_for_a_new_boot(fake, monkeypatch):
     monkeypatch.setattr(server, "_helper", helper)
     monkeypatch.setattr(server.asyncio, "sleep", no_sleep)
     monkeypatch.setattr(server, "health_check", health)
-    out = asyncio.run(server.server_reboot(server="owl"))
-    assert ("owl", "haic-power", ("reboot",)) in calls
-    assert "owl is back" in out and "'status': 'ok'" in out
+    out = asyncio.run(server.server_reboot(server="web1"))
+    assert ("web1", "haic-power", ("reboot",)) in calls
+    assert "web1 is back" in out and "'status': 'ok'" in out
 
 
 def test_journal_upload_keeps_retrying():

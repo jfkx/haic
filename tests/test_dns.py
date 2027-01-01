@@ -249,14 +249,14 @@ def test_secondary_setup_views():
 
 
 def test_single_label_zone_only_on_a_secondary():
-    assert run("zone-add", "home", "cat.home", "h@example.net", "10.0.0.2").returncode == 2
+    assert run("zone-add", "home", "host1.home", "h@example.net", "10.0.0.2").returncode == 2
     env = {**os.environ, "HAIC_DNS_DRY_RUN": "1", "HAIC_DNS_TEST_SECONDARY": "1"}
-    res = subprocess.run([str(DNS), "zone-add", "home", "cat.home", "h@example.net", "10.0.0.2"],
+    res = subprocess.run([str(DNS), "zone-add", "home", "host1.home", "h@example.net", "10.0.0.2"],
                          capture_output=True, text=True, env=env)
     assert res.returncode == 0, res.stderr
     conf = res.stdout.split("--- home.conf", 1)[1]
     assert "allow-transfer { none; };" in conf and "haic-acme" not in conf and "dnssec" not in conf
-    assert "cat\tIN\tA\t10.0.0.2" in res.stdout
+    assert "host1\tIN\tA\t10.0.0.2" in res.stdout
 
 
 @pytest.mark.parametrize(

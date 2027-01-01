@@ -12,7 +12,7 @@ import pytest
 DNS = Path(__file__).resolve().parents[1] / "server" / "sbin" / "haic-dns"
 
 
-def ds_told(keys, zone="d4nd.cz", key="36835"):
+def ds_told(keys, zone="example.cz", key="12345"):
     fn = subprocess.run(["sed", "-n", "/^ds_told() {/,/^}/p", str(DNS)], capture_output=True, text=True).stdout
     assert fn
     script = f'set -euo pipefail; DNSSEC_KEYS="$1"; {fn}\nds_told "$2" "$3"'
@@ -21,8 +21,8 @@ def ds_told(keys, zone="d4nd.cz", key="36835"):
     return res.stdout.strip()
 
 
-def state(keys, lines, name="Kd4nd.cz.+013+36835.state"):
-    (keys / name).write_text("; This is the state of key 36835, for d4nd.cz.\nKSK: yes\n" + "".join(l + "\n" for l in lines))
+def state(keys, lines, name="Kexample.cz.+013+12345.state"):
+    (keys / name).write_text("; This is the state of key 12345, for example.cz.\nKSK: yes\n" + "".join(l + "\n" for l in lines))
 
 
 @pytest.mark.parametrize("lines, told", [
