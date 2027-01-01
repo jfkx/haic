@@ -196,6 +196,20 @@ gen_password() { # 32 characters without l I 1 0 O o
     head -c 96 /dev/urandom | base64 -w0 | tr -dc 'A-HJ-NP-Za-km-np-z2-9' | head -c 32
 }
 
+# Grafana answers /api/health only after its database migrations – on the
+# first start of a new installation that takes a minute or more.
+GF_START_TIMEOUT=180
+wait_grafana() {
+    local waited=0
+    while [ "$waited" -lt "$GF_START_TIMEOUT" ]; do
+        curl -fs -o /dev/null --max-time 2 http://127.0.0.1:3000/api/health && return 0
+        systemctl is-failed --quiet grafana-server && break
+        sleep 2
+        waited=$((waited + 2))          # the pauses only: at least this long
+    done
+    fail "Grafana does not answer on 127.0.0.1:3000 (waited up to $GF_START_TIMEOUT s): $(journalctl -u grafana-server -n 3 --no-pager -o cat | tr '\n' ' ')"
+}
+
 # Set Grafana's admin password from the file – Grafana itself applies the
 # configured password only when it creates its database.
 apply_admin_password() {
@@ -203,6 +217,7 @@ apply_admin_password() {
     # /var/lib/grafana, logs, plugins); the bare binary would look for the
     # database below /usr/share/grafana.
     [ -x /usr/sbin/grafana ] || fail "/usr/sbin/grafana not found"
+    wait_grafana
     local err
     # working directory as for the service: Grafana panics when it cannot
     # read the current directory (sudo keeps the caller's, e.g. /home/haic)
@@ -345,6 +360,7 @@ cmd_logs_setup() {
     systemctl enable victoria-logs >/dev/null 2>&1
     systemctl restart victoria-logs grafana-server
     sleep 3
+    wait_grafana
     systemctl is-active --quiet victoria-logs || fail "VictoriaLogs did not start: $(journalctl -u victoria-logs -n 3 --no-pager -o cat | tr '\n' ' ')"
     local code
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:9428/select/logsql/query?query=_time:1m || true)
@@ -437,13 +453,8 @@ cmd_setup() {
     systemctl daemon-reload
     systemctl enable "$VM" grafana-server >/dev/null 2>&1
     systemctl restart "$VM" grafana-server
-    local i
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-        curl -fs -o /dev/null --max-time 2 http://127.0.0.1:3000/api/health && break
-        sleep 2
-    done
+    wait_grafana
     systemctl is-active --quiet "$VM" || fail "VictoriaMetrics did not start: $(journalctl -u "$VM" -n 3 --no-pager -o cat | tr '\n' ' ')"
-    systemctl is-active --quiet grafana-server || fail "Grafana did not start: $(journalctl -u grafana-server -n 3 --no-pager -o cat | tr '\n' ' ')"
     apply_admin_password
     echo "monitoring ready: VictoriaMetrics on 127.0.0.1:8428 (retention ${retention} days), Grafana on 127.0.0.1:3000"
     echo "Grafana login: admin, password in $GF_PASS (root only – never shown here)"
