@@ -285,3 +285,34 @@ def test_issue_summary(tmp_path):
     both = issue_summary(tmp_path, st, "3", "2", "40")
     assert both.startswith("repository errors on the backup host (40:")
     assert both.endswith("; files on this server could not be read (2: /srv/www/a /srv/www/b)")
+
+
+# ---------------------------------------------------------------- setup summary
+
+def summary(rest_kept: str, repo_kept: str) -> str:
+    body = subprocess.run(["sed", "-n", "/^setup_summary() {/,/^}/p", str(B)], capture_output=True, text=True).stdout
+    assert body
+    res = subprocess.run(["bash", "-c", f"set -euo pipefail\nCONF=/etc/haic/backup.conf\n{body}\nsetup_summary {rest_kept} {repo_kept} owl"],
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    return res.stdout
+
+
+def test_setup_rerun_says_kept():
+    # a new URL for an existing client keeps its passwords – the old text
+    # said "credentials generated" either way
+    out = summary("1", "1")
+    assert "credentials: kept (existing REST_PASSWORD and RESTIC_PASSWORD)" in out
+    assert "generated" not in out and "password manager" not in out
+    assert "backup_link <this server> <backup host>" in out
+
+
+@pytest.mark.parametrize("rest, repo, what", [
+    ("0", "0", "credentials: generated in"),
+    ("1", "0", "REST_PASSWORD kept, RESTIC_PASSWORD generated"),
+])
+def test_setup_new_repository_password_must_be_kept(rest, repo, what):
+    out = summary(rest, repo)
+    assert what in out
+    assert "keep RESTIC_PASSWORD from /etc/haic/backup.conf in a password manager" in out
+    assert "create the user 'owl' with REST_PASSWORD" in out
