@@ -24,7 +24,7 @@
 #   haic-web sftp-key-del <site> <SHA256:fingerprint>
 #   haic-web sftp-db-tunnel <site> on|off
 #   haic-web proxy-set <hostname> <upstream> [--cert <cert-name>] [--allow <cidr>]...
-#                      [--max-body <MB>] [--timeout <s>]
+#                      [--max-body <MB>] [--timeout <s>] [--http1]
 #   haic-web proxy-list
 #   haic-web proxy-del <hostname>
 #
@@ -1878,8 +1878,8 @@ cmd_conf_check() {
 
 proxy_get() { sed -n "s/^$2=//p" "$PROXY_DIR/$1.env"; }
 
-render_proxy() { # <name> <upstream> <cert|-> <allow list> <max body MB> <timeout s>
-    local name=$1 upstream=$2 cert=$3 allow=$4 body=$5 timeout=$6 fmt="" a
+render_proxy() { # <name> <upstream> <cert|-> <allow list> <max body MB> <timeout s> [<http2 on|off>]
+    local name=$1 upstream=$2 cert=$3 allow=$4 body=$5 timeout=$6 http2=${7:-on} fmt="" a
     if [ "$dry_run" = 1 ] || grep -qs '^log_format haic ' "$NGINX_GLOBAL"; then fmt=" haic"; fi
     echo "# Managed by haic-web (proxy) – do not edit by hand."
     if [ "$cert" != - ]; then
@@ -1893,8 +1893,7 @@ server {
 
 server {
     listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;
+    listen [::]:443 ssl;$([ "$http2" = off ] && printf '\n    # HTTP/1.1 only (--http1): e.g. systemd-journal-upload aborts over HTTP/2' || printf '\n    http2 on;')
     server_name $name;
     ssl_certificate $LE_LIVE/$cert/fullchain.pem;
     ssl_certificate_key $LE_LIVE/$cert/privkey.pem;
@@ -1946,7 +1945,8 @@ apply_proxy() { # <name> – render, check, reload; restore on failure
     local name=$1 vhost="$NGINX_AVAILABLE/haic-proxy-$1.conf" link="$NGINX_ENABLED/haic-proxy-$1.conf" tmp old=""
     tmp=$(mktemp)
     render_proxy "$name" "$(proxy_get "$name" upstream)" "$(v=$(proxy_get "$name" cert); echo "${v:--}")" \
-        "$(proxy_get "$name" allow)" "$(proxy_get "$name" max_body)" "$(proxy_get "$name" timeout)" > "$tmp"
+        "$(proxy_get "$name" allow)" "$(proxy_get "$name" max_body)" "$(proxy_get "$name" timeout)" \
+        "$(v=$(proxy_get "$name" http2); echo "${v:-on}")" > "$tmp"
     if [ -e "$vhost" ]; then old=$(mktemp); cp -p "$vhost" "$old"; backup_file "$vhost"; fi
     install -o root -g root -m 644 "$tmp" "$vhost"
     rm -f "$tmp"
@@ -1971,9 +1971,9 @@ valid_cidr() { # IPv4 (octets <= 255) or IPv6, optional /prefix
 }
 
 cmd_proxy_set() {
-    [ $# -ge 2 ] || die "usage: haic-web proxy-set <hostname> <upstream> [--cert <cert-name>] [--allow <cidr>]... [--max-body <MB>] [--timeout <s>]"
+    [ $# -ge 2 ] || die "usage: haic-web proxy-set <hostname> <upstream> [--cert <cert-name>] [--allow <cidr>]... [--max-body <MB>] [--timeout <s>] [--http1]"
     norm_site "$1"
-    local name=$REPLY upstream=$2 cert="" allow=() body=64 timeout=60
+    local name=$REPLY upstream=$2 cert="" allow=() body=64 timeout=60 http2=on
     [[ $upstream =~ $UPSTREAM_RE ]] || die "invalid upstream: $upstream (127.0.0.1:<port>, [::1]:<port> or a private address)"
     local port=${upstream##*:}; port=${port%%/*}
     [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "invalid port in upstream: $upstream"
@@ -1989,12 +1989,13 @@ cmd_proxy_set() {
                         [[ $2 =~ ^[0-9]{1,5}$ ]] || die "invalid --max-body: $2 (MB, 0 = unlimited)"; body=$2; shift 2 ;;
             --timeout)  [ $# -ge 2 ] || die "--timeout needs a value"
                         [[ $2 =~ ^[0-9]{1,4}$ ]] && [ "$2" -ge 1 ] || die "invalid --timeout: $2 (seconds)"; timeout=$2; shift 2 ;;
+            --http1)    http2=off; shift ;;
             *) die "unknown option: $1" ;;
         esac
     done
     [ ${#allow[@]} -le 50 ] || die "too many --allow networks (max 50)"
     if [ "$dry_run" = 1 ]; then
-        render_proxy "$name" "$upstream" "${cert:--}" "${allow[*]}" "$body" "$timeout"
+        render_proxy "$name" "$upstream" "${cert:--}" "${allow[*]}" "$body" "$timeout" "$http2"
         return 0
     fi
     require_tools
@@ -2007,15 +2008,15 @@ cmd_proxy_set() {
     install -d -o root -g root -m 755 "$PROXY_DIR"
     local f="$PROXY_DIR/$name.env" old=""
     if [ -f "$f" ]; then old=$(mktemp); cp -p "$f" "$old"; fi
-    printf 'name=%s\nupstream=%s\ncert=%s\nallow=%s\nmax_body=%s\ntimeout=%s\n' \
-        "$name" "$upstream" "$cert" "${allow[*]}" "$body" "$timeout" > "$f"
+    printf 'name=%s\nupstream=%s\ncert=%s\nallow=%s\nmax_body=%s\ntimeout=%s\nhttp2=%s\n' \
+        "$name" "$upstream" "$cert" "${allow[*]}" "$body" "$timeout" "$http2" > "$f"
     if ! apply_proxy "$name"; then
         if [ -n "$old" ]; then cp -p "$old" "$f"; else rm -f "$f"; fi
         rm -f "$old"
         fail "configuration check failed, proxy $name unchanged"
     fi
     rm -f "$old"
-    echo "proxy $name -> http://$upstream ($([ -n "$cert" ] && echo "HTTPS, certificate $cert" || echo "HTTP only"); clients: ${allow[*]:-everyone}; max body ${body} MB; timeout ${timeout} s)"
+    echo "proxy $name -> http://$upstream ($([ -n "$cert" ] && echo "HTTPS, certificate $cert" || echo "HTTP only"); clients: ${allow[*]:-everyone}; max body ${body} MB; timeout ${timeout} s$([ "$http2" = on ] || echo "; HTTP/1.1 only"))"
 }
 
 cmd_proxy_list() {
@@ -2024,8 +2025,9 @@ cmd_proxy_list() {
     for f in "$PROXY_DIR"/*.env; do
         [ -e "$f" ] || continue
         n=$(basename "$f" .env)
-        printf '%s upstream=%s cert=%s allow=%s max_body=%sM timeout=%ss\n' "$n" "$(proxy_get "$n" upstream)" \
-            "$(proxy_get "$n" cert)" "$(proxy_get "$n" allow | tr ' ' ',')" "$(proxy_get "$n" max_body)" "$(proxy_get "$n" timeout)"
+        printf '%s upstream=%s cert=%s allow=%s max_body=%sM timeout=%ss http2=%s\n' "$n" "$(proxy_get "$n" upstream)" \
+            "$(proxy_get "$n" cert)" "$(proxy_get "$n" allow | tr ' ' ',')" "$(proxy_get "$n" max_body)" "$(proxy_get "$n" timeout)" \
+            "$(v=$(proxy_get "$n" http2); echo "${v:-on}")"
     done
 }
 

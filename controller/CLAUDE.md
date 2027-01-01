@@ -83,8 +83,10 @@ otherwise go unread in /var/mail/root.
   credentials handed over sealed. Link the collector itself too.
 - Logs: `logs_setup <collector> url=https://<logs host>/` (VictoriaLogs,
   official release with pinned SHA-256, password required; Grafana data
-  source), `proxy_set <logs host> 127.0.0.1:9428` with HTTPS and an allowlist
-  of the servers' addresses, then `logs_link <server> <collector>` – the
+  source), `proxy_set <logs host> 127.0.0.1:9428` with HTTPS, `http2=false`
+  (systemd-journal-upload aborts over HTTP/2) and an allowlist of the
+  servers' addresses (behind NAT also the collector's own public address),
+  then `logs_link <server> <collector>` – the
   server's whole journal (nginx, PHP, bind, haic, sshd …) from now on; the
   ingest credentials travel sealed. While a server ships its logs, nginx
   (access + error, tag `nginx`; access lines end with the host) and fail2ban
