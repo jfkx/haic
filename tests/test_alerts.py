@@ -86,16 +86,16 @@ def test_summary_actions(tmp_path):
     acts = tmp_path / "actions"
     acts.write_text(
         "-- Boot 0123 --\n"
-        "2026-12-04T01:58:12+01:00 owl haic[1234]: haic-update installed "
+        "2026-12-04T01:58:12+01:00 web1 haic[1234]: haic-update installed "
         "8fe452cb03fa096013f36055751700acc0411c1e (by haic)\n"
-        + "".join(f"2026-12-04T02:{i:02d}:00+01:00 owl haic: haic-dns add x{i} (by haic)\n" for i in range(11))
+        + "".join(f"2026-12-04T02:{i:02d}:00+01:00 web1 haic: haic-dns add x{i} (by haic)\n" for i in range(11))
     )
     env = {**os.environ, "HAIC_HEALTH_STATE_DIR": str(tmp_path), "HAIC_HEALTH_INPUT": str(f),
            "HAIC_HEALTH_ACTIONS": str(acts)}
     out = subprocess.run([str(H), "summary"], capture_output=True, text=True, env=env).stdout
     assert "haic changes in 24 h: 12" in out and "• … 2 earlier" in out
     assert "• 02:10 haic-dns add x10" in out and "(by " not in out and "Boot" not in out
-    acts.write_text("2026-12-04T01:58:12+01:00 owl haic: haic-update installed "
+    acts.write_text("2026-12-04T01:58:12+01:00 web1 haic: haic-update installed "
                     "8fe452cb03fa096013f36055751700acc0411c1e (by haic)\n")
     out = subprocess.run([str(H), "summary"], capture_output=True, text=True, env=env).stdout
     assert "• 01:58 haic-update installed 8fe452c\n" in out
@@ -264,7 +264,7 @@ def test_info_message_actions_and_reboot(tmp_path):
 
     assert "telegram json" not in run("b1")                  # first run: only remembers state
     assert "telegram json" not in run("b1")                  # nothing happened
-    acts.write_text("2026-12-13T20:33:28+01:00 owl haic[1]: haic-service reload php8.4-fpm (by haic)\n")
+    acts.write_text("2026-12-13T20:33:28+01:00 web1 haic[1]: haic-service reload php8.4-fpm (by haic)\n")
     msgs = tg_messages(run("b2"))
     assert len(msgs) == 1 and msgs[0]["chat_id"] == "-1002222222222"
     assert "server rebooted" in msgs[0]["text"] and "• 20:33 haic-service reload php8.4-fpm" in msgs[0]["text"]
@@ -330,15 +330,15 @@ def test_mcp_alerts_set_telegram(monkeypatch, tmp_path):
         return remote.Result(0, "ok", "")
 
     monkeypatch.setattr(server, "_helper", helper)
-    asyncio.run(server.alerts_set(server="owl", channel="telegram", token=TG_TOKEN))
+    asyncio.run(server.alerts_set(server="web1", channel="telegram", token=TG_TOKEN))
     assert calls == [("alerts-set", "telegram", TG_TOKEN)]
     assert TG_TOKEN not in (tmp_path / "a.jsonl").read_text()
     for bad in [dict(channel="telegram"), dict(channel="telegram", url="x", token=TG_TOKEN),
                 dict(channel="discord"), dict(channel="slack", url="x")]:
         with pytest.raises(server.ToolError):
-            asyncio.run(server.alerts_set(server="owl", **bad))
-    asyncio.run(server.alerts_telegram_chat(server="owl", kind="reports", chat="-1002222222222"))
-    asyncio.run(server.alerts_route(server="owl", channel="discord", route="off"))
+            asyncio.run(server.alerts_set(server="web1", **bad))
+    asyncio.run(server.alerts_telegram_chat(server="web1", kind="reports", chat="-1002222222222"))
+    asyncio.run(server.alerts_route(server="web1", channel="discord", route="off"))
     assert calls[-2:] == [("alerts-set", "telegram-chat", "reports", "-1002222222222"),
                           ("alerts-route", "discord", "off")]
     audit._logger = None

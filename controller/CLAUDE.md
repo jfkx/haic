@@ -91,7 +91,7 @@ otherwise go unread in /var/mail/root.
   ingest credentials travel sealed. While a server ships its logs, nginx
   (access + error, tag `nginx`; access lines end with the host) and fail2ban
   (tag `fail2ban`) log to the journal too – the files stay. In Grafana:
-  Explore → VictoriaLogs, e.g. `SYSLOG_IDENTIFIER:nginx "d4nd.cz" " 404 "`,
+  Explore → VictoriaLogs, e.g. `SYSLOG_IDENTIFIER:nginx "example.cz" " 404 "`,
   `SYSLOG_IDENTIFIER:fail2ban Ban`, `SYSLOG_IDENTIFIER:haic`,
   `PRIORITY:<=3`. `logs_unlink` stops it.
 - `monitoring_status <collector>` shows each server up/down;

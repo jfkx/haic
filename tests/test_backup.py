@@ -15,10 +15,10 @@ def run(*args, dry=True):
 
 
 def test_setup_dry_run():
-    res = run("setup", "https://backup.example.net/", "owl", "03:45")
+    res = run("setup", "https://backup.example.net/", "web1", "03:45")
     assert res.returncode == 0, res.stderr
     out = res.stdout
-    assert "repository=rest:https://backup.example.net/owl/haic" in out
+    assert "repository=rest:https://backup.example.net/web1/haic" in out
     assert "OnCalendar=*-*-* 03:45:00" in out and "ExecStart=/usr/local/sbin/haic-backup run" in out
     paths = out.split("--- backup\n", 1)[1].splitlines()
     for p in ("/srv/www", "/var/backups/haic", "/var/lib/bind/haic", "/etc/letsencrypt", "/var/lib/haic"):
@@ -43,8 +43,8 @@ def test_default_user_and_prefix():
         ("setup", "https://backup.example.net/;id"),
         ("setup", "https://backup.example.net/", "Owl"),
         ("setup", "https://backup.example.net/", "../x"),
-        ("setup", "https://backup.example.net/", "owl", "25:00"),
-        ("setup", "https://backup.example.net/", "owl", "03:45", "x"),
+        ("setup", "https://backup.example.net/", "web1", "25:00"),
+        ("setup", "https://backup.example.net/", "web1", "03:45", "x"),
         ("run", "x"),
         ("status", "x"),
         ("snapshots", "x"),
@@ -144,14 +144,14 @@ def test_backup_link_hands_over_only_ciphertext(monkeypatch, tmp_path):
             return remote.Result(0, "age1" + "q" * 58 + "\n", "")
         if helper == "haic-backup":
             return remote.Result(0, sealed, "")
-        return remote.Result(0, "client owl: login added", "")
+        return remote.Result(0, "client web1: login added", "")
 
     monkeypatch.setattr(server, "_helper", fake)
-    out = asyncio.run(server.backup_link(client="owl", backup_server="cat"))
-    assert out == "client owl: login added"
-    assert calls[0][:3] == ("cat", "haic-secret", ("pubkey",))
-    assert calls[1][:3] == ("owl", "haic-backup", ("export", "age1" + "q" * 58))
-    assert calls[2][:3] == ("cat", "haic-backuphost", ("client-add",)) and calls[2][3] == sealed.encode()
+    out = asyncio.run(server.backup_link(client="web1", backup_server="srv2"))
+    assert out == "client web1: login added"
+    assert calls[0][:3] == ("srv2", "haic-secret", ("pubkey",))
+    assert calls[1][:3] == ("web1", "haic-backup", ("export", "age1" + "q" * 58))
+    assert calls[2][:3] == ("srv2", "haic-backuphost", ("client-add",)) and calls[2][3] == sealed.encode()
     assert "SEALED" not in (tmp_path / "audit.jsonl").read_text()       # never logged
     audit._logger = None
 
@@ -174,10 +174,10 @@ def test_cert_link_hands_over_only_ciphertext(monkeypatch, tmp_path):
         return remote.Result(0, "haic-acme key of the dns-primary stored", "")
 
     monkeypatch.setattr(server, "_helper", fake)
-    out = asyncio.run(server.cert_link(acme_server="cat", dns_primary="wolf"))
+    out = asyncio.run(server.cert_link(acme_server="srv2", dns_primary="dns1"))
     assert out == "haic-acme key of the dns-primary stored"
-    assert calls[1][:3] == ("wolf", "haic-dns", ("acme-key-export", "age1" + "q" * 58))
-    assert calls[2][:3] == ("cat", "haic-cert", ("key-import",)) and calls[2][3] == sealed.encode()
+    assert calls[1][:3] == ("dns1", "haic-dns", ("acme-key-export", "age1" + "q" * 58))
+    assert calls[2][:3] == ("srv2", "haic-cert", ("key-import",)) and calls[2][3] == sealed.encode()
     assert "ACMEKEY" not in (tmp_path / "audit.jsonl").read_text()
     audit._logger = None
 
@@ -189,8 +189,8 @@ def test_dns_secondary_setup_hands_over_only_ciphertext(monkeypatch, tmp_path):
     monkeypatch.setenv("HAIC_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
     audit._logger = None
     inv = tmp_path / "inventory.yaml"
-    inv.write_text("servers:\n  wolf: {host: wolf.example.net, address: 192.0.2.53, roles: [dns-primary]}\n"
-                   "  cat: {host: cat.example.net, roles: [dns-secondary]}\n")
+    inv.write_text("servers:\n  dns1: {host: dns1.example.net, address: 192.0.2.53, roles: [dns-primary]}\n"
+                   "  srv2: {host: srv2.example.net, roles: [dns-secondary]}\n")
     monkeypatch.setenv("HAIC_CONFIG", str(tmp_path))
     monkeypatch.setenv("HAIC_ENV_FILE", "/dev/null")
     calls = []
@@ -205,11 +205,11 @@ def test_dns_secondary_setup_hands_over_only_ciphertext(monkeypatch, tmp_path):
         return remote.Result(0, "ok", "")
 
     monkeypatch.setattr(server, "_helper", fake)
-    out = asyncio.run(server.dns_secondary_setup(server="cat", primary="wolf",
+    out = asyncio.run(server.dns_secondary_setup(server="srv2", primary="dns1",
                                                  internal_networks=["10.0.0.0/8"], extra_port=1053))
     assert out == "ok"
-    assert calls[1][:3] == ("wolf", "haic-dns", ("xfr-key-export", "age1" + "q" * 58))
-    assert calls[2][:3] == ("cat", "haic-dns", ("xfr-key-import",)) and calls[2][3] == sealed.encode()
+    assert calls[1][:3] == ("dns1", "haic-dns", ("xfr-key-export", "age1" + "q" * 58))
+    assert calls[2][:3] == ("srv2", "haic-dns", ("xfr-key-import",)) and calls[2][3] == sealed.encode()
     assert calls[3][2] == ("secondary-setup", "192.0.2.53", "--internal", "10.0.0.0/8", "--port", "1053")
     assert "XFRKEY" not in (tmp_path / "audit.jsonl").read_text()
     audit._logger = None
@@ -292,7 +292,7 @@ def test_issue_summary(tmp_path):
 def summary(rest_kept: str, repo_kept: str) -> str:
     body = subprocess.run(["sed", "-n", "/^setup_summary() {/,/^}/p", str(B)], capture_output=True, text=True).stdout
     assert body
-    res = subprocess.run(["bash", "-c", f"set -euo pipefail\nCONF=/etc/haic/backup.conf\n{body}\nsetup_summary {rest_kept} {repo_kept} owl"],
+    res = subprocess.run(["bash", "-c", f"set -euo pipefail\nCONF=/etc/haic/backup.conf\n{body}\nsetup_summary {rest_kept} {repo_kept} web1"],
                          capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
     return res.stdout
@@ -315,4 +315,4 @@ def test_setup_new_repository_password_must_be_kept(rest, repo, what):
     out = summary(rest, repo)
     assert what in out
     assert "keep RESTIC_PASSWORD from /etc/haic/backup.conf in a password manager" in out
-    assert "create the user 'owl' with REST_PASSWORD" in out
+    assert "create the user 'web1' with REST_PASSWORD" in out

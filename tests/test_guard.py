@@ -66,9 +66,9 @@ def scanner_regex():
     ("GET /backup.sql HTTP/1.1", 404), ("GET /.env?x=1 HTTP/1.1", 403), ("GET /phpinfo.php HTTP/1.1", 404),
 ])
 def test_scanner_filter_matches_probes(request_line, status):
-    line = f'34.34.247.142 - - [] "{request_line}" {status} 153 "-" "Mozilla/5.0" "d4nd.cz"'
+    line = f'192.0.2.44 - - [] "{request_line}" {status} 153 "-" "Mozilla/5.0" "example.cz"'
     m = scanner_regex().search(line)
-    assert m and m.group("host") == "34.34.247.142"
+    assert m and m.group("host") == "192.0.2.44"
 
 
 @pytest.mark.parametrize("request_line, status", [
@@ -79,7 +79,7 @@ def test_scanner_filter_matches_probes(request_line, status):
     ("GET /robots.txt HTTP/1.1", 404), ("GET /docs/backup.sql.html HTTP/1.1", 404),
 ])
 def test_scanner_filter_ignores_normal_requests(request_line, status):
-    line = f'9.9.9.9 - - [] "{request_line}" {status} 1 "-" "Mozilla/5.0" "d4nd.cz"'
+    line = f'9.9.9.9 - - [] "{request_line}" {status} 1 "-" "Mozilla/5.0" "example.cz"'
     assert not scanner_regex().search(line)
 
 
@@ -101,14 +101,14 @@ def test_dns_options_have_rate_limit():
         ("setup", "x"),
         ("trust",),
         ("trust", "0.0.0.0/0"),
-        ("trust", "85.70.69.46", "x"),
+        ("trust", "203.0.113.9", "x"),
         ("untrust", "1.2.3.4;id"),
         ("setup", "--trusted"),
-        ("setup", "--trusted", "85.70.69.46", "x"),
+        ("setup", "--trusted", "203.0.113.9", "x"),
         ("setup", "--trusted", "0.0.0.0/0"),
         ("setup", "--trusted", "85.0.0.0/4"),
         ("setup", "--trusted", "2001:db8::/16"),
-        ("setup", "--trusted", "85.70.69.46;id"),
+        ("setup", "--trusted", "203.0.113.9;id"),
         ("setup", "--trusted", "example.com"),
         ("setup", "--trusted", ",".join(f"10.0.0.{i}" for i in range(21))),
         ("status", "x"),
@@ -123,9 +123,9 @@ def test_rejects(args):
 
 
 def test_trusted_addresses_are_never_banned():
-    jail = setup_parts("--trusted", "85.70.69.46,2001:db8::/48")["jail"]
+    jail = setup_parts("--trusted", "203.0.113.9,2001:db8::/48")["jail"]
     lines = [l for l in jail.splitlines() if l.startswith("ignoreip = ")]
     assert len(lines) == 9
-    assert all(l.endswith(" fc00::/7 85.70.69.46 2001:db8::/48") for l in lines)
+    assert all(l.endswith(" fc00::/7 203.0.113.9 2001:db8::/48") for l in lines)
     plain = setup_parts("--trusted", "none")["jail"]
-    assert "85.70.69.46" not in plain
+    assert "203.0.113.9" not in plain
