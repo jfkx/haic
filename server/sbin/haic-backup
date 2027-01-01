@@ -134,9 +134,9 @@ cmd_setup() {
         apt-get install -y -q -o DPkg::Lock::Timeout=120 -- restic
     fi
     install -d -m 700 /etc/haic "$STATE_DIR" "$CACHE_DIR"
-    local rest_pw repo_pw tmp
-    rest_pw=$(conf_get REST_PASSWORD); [ -n "$rest_pw" ] || rest_pw=$(gen_secret)
-    repo_pw=$(conf_get RESTIC_PASSWORD); [ -n "$repo_pw" ] || repo_pw=$(gen_secret)
+    local rest_pw repo_pw tmp rest_kept=1 repo_kept=1
+    rest_pw=$(conf_get REST_PASSWORD); [ -n "$rest_pw" ] || { rest_pw=$(gen_secret); rest_kept=0; }
+    repo_pw=$(conf_get RESTIC_PASSWORD); [ -n "$repo_pw" ] || { repo_pw=$(gen_secret); repo_kept=0; }
     tmp=$(mktemp)
     chmod 600 "$tmp"
     printf '%s\n' "# Managed by haic-backup – secrets, never print or copy into notes." \
@@ -148,10 +148,24 @@ cmd_setup() {
     systemctl daemon-reload
     systemctl enable --now haic-backup.timer >/dev/null 2>&1
     echo "backup set up: repository $repo, daily at $time (haic-backup.timer)"
-    echo "credentials generated in $CONF (root only) – never shown here. On the backup host:"
-    echo "  1. create the rest-server user '$user' with REST_PASSWORD from $CONF"
-    echo "  2. keep RESTIC_PASSWORD from $CONF in a password manager and on the backup host (pruning)"
-    echo "then: haic-backup run (initializes the repository on the first run)"
+    setup_summary "$rest_kept" "$repo_kept" "$user"
+}
+
+# What happened to the credentials and what comes next. A re-run (e.g. a
+# new backup host URL) keeps the existing passwords – saying "generated"
+# then sent people looking for new ones.
+setup_summary() { # <rest kept 0|1> <repository password kept 0|1> <user>
+    local what
+    case "$1$2" in
+        11) what="kept (existing REST_PASSWORD and RESTIC_PASSWORD)" ;;
+        00) what="generated" ;;
+        10) what="REST_PASSWORD kept, RESTIC_PASSWORD generated" ;;
+        01) what="REST_PASSWORD generated, RESTIC_PASSWORD kept" ;;
+    esac
+    echo "credentials: $what in $CONF (root only) – never shown here"
+    [ "$2" = 1 ] || echo "keep RESTIC_PASSWORD from $CONF in a password manager – without it the backups cannot be read"
+    echo "next, haic backup host: backup_link <this server> <backup host> (hands the login over sealed), then haic-backup run"
+    echo "next, other rest-server: create the user '$3' with REST_PASSWORD from $CONF (docs/backup-server.md), then haic-backup run"
 }
 
 state_set() { # <key> <value>

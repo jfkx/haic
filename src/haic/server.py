@@ -1088,9 +1088,12 @@ async def backup_setup(server: str, url: str, user: str | None = None, time: str
     url: https://backup-host[/prefix]; user: rest-server user (default: the
     server's short hostname); time: daily HH:MM (after the 03:15 database
     dump). Generates the rest-server and repository passwords on the server
-    (/etc/haic/backup.conf, root only) – they are never shown: the admin
-    copies them to the backup host and a password manager by hand
-    (docs/backup-server.md). Then backup_run creates the repository."""
+    (/etc/haic/backup.conf, root only), or keeps the existing ones on a
+    re-run (e.g. a new backup host URL) – they are never shown. With a haic
+    backup host, backup_link hands them over sealed; for another
+    rest-server the admin copies them by hand (docs/backup-server.md).
+    RESTIC_PASSWORD belongs in a password manager. Then backup_run creates
+    the repository (or continues an existing one)."""
     args = ["setup", url, user or "-", time]
     return _text(await _helper(server, "haic-backup", *args, timeout=600))
 
