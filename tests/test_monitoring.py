@@ -243,3 +243,17 @@ def test_server_reboot_waits_for_a_new_boot(fake, monkeypatch):
     out = asyncio.run(server.server_reboot(server="owl"))
     assert ("owl", "haic-power", ("reboot",)) in calls
     assert "owl is back" in out and "'status': 'ok'" in out
+
+
+def test_journal_upload_keeps_retrying():
+    # the default start limit gave up for good after 5 quick failures (seen
+    # after a reboot); the agent's drop-in lifts it, logs-remove deletes it
+    src = (Path(__file__).resolve().parents[1] / "server" / "sbin" / "haic-agent").read_text()
+    body = subprocess.run(["sed", "-n", "/^render_upload_dropin() {/,/^}/p"],
+                          input=src, capture_output=True, text=True).stdout
+    out = subprocess.run(["bash", "-c", body + "\nrender_upload_dropin"], capture_output=True, text=True).stdout
+    assert out.splitlines()[1:] == ["[Unit]", "StartLimitIntervalSec=0", "After=nss-lookup.target"]
+    setup = src[src.index("cmd_logs_setup() {"):src.index("cmd_logs_remove() {")]
+    assert 'render_upload_dropin > "$UPLOAD_DROPIN"' in setup and "reset-failed systemd-journal-upload" in setup
+    remove = src[src.index("cmd_logs_remove() {"):]
+    assert '"${UPLOAD_DROPIN:?}"' in remove[:remove.index("\n}\n")]

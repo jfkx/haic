@@ -644,6 +644,7 @@ async def proxy_set(
     allow: list[str] | None = None,
     max_body_mb: int = 64,
     timeout: int = 60,
+    http2: bool = True,
 ) -> str:
     """Create or replace a proxy site: nginx forwards hostname to a local
     service (Grafana, rest-server, log ingest …). upstream: 127.0.0.1:<port>,
@@ -653,14 +654,18 @@ async def proxy_set(
     always allowed. max_body_mb: request size (default 64; 256 for a
     rest-server – restic packs are at most 128 MiB; 0 = unlimited only as a
     deliberate exception).
-    timeout: upstream read timeout in seconds. Streams requests, passes
-    WebSockets, sends the security headers; checked with nginx -t."""
+    timeout: upstream read timeout in seconds. http2=False: HTTP/1.1 only –
+    required for the log ingest (systemd-journal-upload aborts over HTTP/2
+    with "Buffer space is too small to write entry"). Streams requests,
+    passes WebSockets, sends the security headers; checked with nginx -t."""
     args = ["proxy-set", hostname, upstream]
     if cert:
         args += ["--cert", cert]
     for a in allow or []:
         args += ["--allow", a]
     args += ["--max-body", str(max_body_mb), "--timeout", str(timeout)]
+    if not http2:
+        args.append("--http1")
     return _text(await _helper(server, "haic-web", *args))
 
 
@@ -1284,7 +1289,9 @@ async def logs_setup(server: str, url: str, retention_days: int = 30) -> str:
     release, version and SHA-256 pinned; 127.0.0.1:9428, password required)
     and its Grafana data source. url: the address the servers send their
     journal to (https://logs.example.net/) – then proxy_set that hostname to
-    127.0.0.1:9428 with HTTPS and an allowlist of the servers' addresses.
+    127.0.0.1:9428 with HTTPS, http2=False (systemd-journal-upload fails over
+    HTTP/2) and an allowlist of the servers' addresses (a collector behind
+    NAT reaches its own hostname from its public address – allow it too).
     Then logs_link for each server. Requires monitoring_setup first."""
     args = ["logs-setup", "--url", url, "--retention", str(retention_days)]
     return _text(await _helper(server, "haic-monitor", *args, timeout=900))

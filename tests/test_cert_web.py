@@ -335,6 +335,17 @@ def test_proxy_https_allowlist():
     assert 'Strict-Transport-Security "max-age=15552000"' in https
 
 
+def test_proxy_http2_by_default_http1_on_request():
+    # systemd-journal-upload aborts over HTTP/2 ("Buffer space is too small
+    # to write entry"), so the log ingest proxy must be able to refuse it
+    default = ok("haic-web", "proxy-set", "logs.example.cz", "127.0.0.1:9428", "--cert", "example.cz")
+    assert "http2 on;" in default.split("listen 443", 1)[1]
+    h1 = ok("haic-web", "proxy-set", "logs.example.cz", "127.0.0.1:9428", "--cert", "example.cz", "--http1")
+    https = h1.split("listen 443", 1)[1]
+    assert "http2" not in https.replace("HTTP/2", "")        # only the comment mentions it
+    assert "# HTTP/1.1 only (--http1)" in https
+
+
 def test_proxy_http_open_defaults():
     out = ok("haic-web", "proxy-set", "grafana.example.cz", "[::1]:3000/grafana/")
     assert "listen 443" not in out and "deny all" not in out and "Strict-Transport" not in out

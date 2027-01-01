@@ -49,6 +49,7 @@ UNITS_RE='(nginx|named|mariadb|php[0-9.]+-fpm|fail2ban|ssh|restic-rest-server|vi
 configured() { [ -s "$WEBCONF" ] && [ -f "$DROPIN" ]; }
 
 UPLOAD_CONF=/etc/systemd/journal-upload.conf.d/haic.conf
+UPLOAD_DROPIN=/etc/systemd/system/systemd-journal-upload.service.d/haic.conf
 F2B_UNIT=/etc/systemd/system/haic-fail2ban-journal.service
 
 # nginx and fail2ban into the journal while it is shipped (on/off)
@@ -105,7 +106,11 @@ cmd_logs_setup() {
             printf 'LAST_CURSOR=%s\n' "$cursor" > "$UPLOAD_STATE_DIR/state"
         fi
     fi
+    install -d -m 755 "${UPLOAD_DROPIN%/*}"
+    render_upload_dropin > "$UPLOAD_DROPIN"
+    systemctl daemon-reload
     systemctl enable systemd-journal-upload >/dev/null 2>&1
+    systemctl reset-failed systemd-journal-upload 2>/dev/null || true
     systemctl restart systemd-journal-upload
     sleep 3
     systemctl is-active --quiet systemd-journal-upload \
@@ -114,11 +119,21 @@ cmd_logs_setup() {
     echo "logs: the journal is sent to the collector (systemd-journal-upload, from now on)$([ -d /var/lib/haic/web ] && echo ", nginx logs included")$([ -f "$F2B_UNIT" ] && echo ", fail2ban included")"
 }
 
+# Keep retrying: the unit restarts on failure (backing off to 60 s), but
+# the default start limit gives up for good after 5 quick failures – e.g.
+# at boot before the resolver answers, or while the collector restarts.
+# A unit that keeps failing still shows up in haic-health.
+render_upload_dropin() {
+    printf '%s\n' "# Managed by haic-agent (logs-setup)." "[Unit]" "StartLimitIntervalSec=0" \
+        "After=nss-lookup.target"
+}
+
 cmd_logs_remove() {
     [ $# -eq 0 ] || die "usage: haic-agent logs-remove"
     audit "haic-agent logs-remove"
     systemctl disable --now systemd-journal-upload >/dev/null 2>&1 || true
-    rm -f "${UPLOAD_CONF:?}"
+    rm -f "${UPLOAD_CONF:?}" "${UPLOAD_DROPIN:?}"
+    systemctl daemon-reload
     journal_extras off
     echo "logs: journal upload stopped, ingest credentials deleted, nginx and fail2ban no longer log to the journal"
 }
